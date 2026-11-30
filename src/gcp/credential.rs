@@ -1061,6 +1061,7 @@ mod tests {
             retry_config: RetryConfig::default(),
             client_options: ClientOptions::default(),
             skip_signature: false,
+            disable_bulk_delete: false,
         };
         let client =
             GoogleCloudStorageClient::new(config, HttpClient::new(UnusedHttpService)).unwrap();
@@ -1106,6 +1107,7 @@ mod tests {
             retry_config: RetryConfig::default(),
             client_options: ClientOptions::default(),
             skip_signature: false,
+            disable_bulk_delete: false,
         };
         let client =
             GoogleCloudStorageClient::new(config, HttpClient::new(UnusedHttpService)).unwrap();
