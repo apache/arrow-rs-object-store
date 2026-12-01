@@ -814,6 +814,54 @@ mod tests {
 
     #[cfg(feature = "reqwest")]
     #[tokio::test]
+    async fn upload_canned_acl() {
+        use crate::{Attribute, Attributes};
+
+        let mock = MockServer::new().await;
+        let store = AmazonS3Builder::new()
+            .with_endpoint(mock.url())
+            .with_bucket_name("test-bucket")
+            .with_allow_http(true)
+            .with_skip_signature(true)
+            .build()
+            .unwrap();
+        let path = Path::from("object");
+
+        for (multipart, acl) in [
+            (false, Some("public-read")),
+            (true, Some("private")),
+            (false, None),
+        ] {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            mock.push_fn(move |req| {
+                tx.send(req.headers().get("x-amz-acl").cloned()).unwrap();
+                let body = if multipart {
+                    "<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>"
+                } else {
+                    ""
+                };
+                Response::builder().header(ETAG, "etag").body(body.to_string()).unwrap()
+            });
+
+            let attributes = Attributes::from_iter(acl.map(|value| (Attribute::Acl, value)));
+            if multipart {
+                store
+                    .put_multipart_opts(&path, attributes.into())
+                    .await
+                    .unwrap();
+            } else {
+                store
+                    .put_opts(&path, "data".into(), attributes.into())
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(rx.await.unwrap(), acl.map(HeaderValue::from_static));
+        }
+        mock.shutdown().await;
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
     async fn retries_multipart_part_operation() {
         let mock = MockServer::new().await;
         mock.push(
