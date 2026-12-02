@@ -848,11 +848,13 @@ mod tests {
         use http::header::AUTHORIZATION;
 
         #[derive(Clone, Debug)]
-        struct ExpressService;
+        struct ExpressService(Option<HeaderMap>);
 
         impl HttpConnector for ExpressService {
-            fn connect(&self, _: &ClientOptions) -> Result<HttpClient> {
-                Ok(HttpClient::new(self.clone()))
+            fn connect(&self, options: &ClientOptions) -> Result<HttpClient> {
+                Ok(HttpClient::new(Self(
+                    options.get_default_headers().cloned(),
+                )))
             }
         }
 
@@ -866,6 +868,10 @@ mod tests {
                 let query = request.uri().query().unwrap();
                 if query == "session" {
                     assert!(auth.contains("Credential=iam-key/"));
+                    let defaults = self.0.as_ref().unwrap();
+                    assert!(!defaults.contains_key("if-none-match"));
+                    assert!(!defaults.contains_key("if-match"));
+                    assert_eq!(defaults["x-test-header"], "preserved");
                     return Ok(HttpResponse::new(concat!(
                         "<CreateSessionResult><Credentials>",
                         "<AccessKeyId>express-key</AccessKeyId><SecretAccessKey>express-secret</SecretAccessKey>",
@@ -903,13 +909,17 @@ mod tests {
             }
         }
 
+        let mut headers = HeaderMap::new();
+        headers.insert(IF_NONE_MATCH, HeaderValue::from_static("*"));
+        headers.insert("x-test-header", HeaderValue::from_static("preserved"));
         let store = AmazonS3Builder::new()
             .with_bucket_name("test--use1-az4--x-s3")
             .with_s3_express(true)
             .with_access_key_id("iam-key")
             .with_secret_access_key("iam-secret")
             .with_token("iam-token")
-            .with_http_connector(ExpressService)
+            .with_http_connector(ExpressService(None))
+            .with_client_options(ClientOptions::new().with_default_headers(headers))
             .build()
             .unwrap();
         let source = Path::from("source");
@@ -931,7 +941,7 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            store.client.complete_multipart(&target, &upload, vec![copy, put], CompleteMultipartMode::Create).await,
+            store.client.complete_multipart(&target, &upload, vec![copy, put], CompleteMultipartMode::Overwrite).await,
             Err(Error::Precondition { path, .. }) if path == "target"
         ));
     }
