@@ -427,7 +427,17 @@ impl ObjectStore for AmazonS3 {
                         let upload_id = self
                             .client
                             .create_multipart(to, PutMultipartOptions::default())
-                            .await?;
+                            .await
+                            .map_err(|error| match error {
+                                // Initiation only addresses the destination.
+                                Error::NotFound { .. } | Error::AlreadyExists { .. } => {
+                                    Error::Generic {
+                                        store: STORE,
+                                        source: Box::new(error),
+                                    }
+                                }
+                                error => error,
+                            })?;
 
                         let res = async {
                             let part_id = self
@@ -474,7 +484,8 @@ impl ObjectStore for AmazonS3 {
                 let req = self.client.copy_request(from, to);
                 match req.header(k, v).send().await {
                     Err(RequestError::Retry { source, .. })
-                        if source.is_s3_conditional_conflict() =>
+                        if source.status() == Some(StatusCode::CONFLICT)
+                            && status != StatusCode::CONFLICT =>
                     {
                         Err(Error::Generic {
                             store: "S3",
@@ -807,6 +818,12 @@ mod tests {
                 "<Error><Code>ConditionalRequestConflict</Code></Error>",
                 "generic",
             ),
+            (
+                409,
+                "<Error><Code>OperationAborted</Code></Error>",
+                "generic",
+            ),
+            (404, "<Error><Code>NoSuchKey</Code></Error>", "missing"),
             (403, "<Error><Code>AccessDenied</Code></Error>", "denied"),
             (
                 200,
@@ -834,9 +851,30 @@ mod tests {
                     matches!(result, Err(Error::PermissionDenied { .. })),
                     "{result:?}"
                 ),
+                "missing" => assert!(matches!(result, Err(Error::NotFound { .. })), "{result:?}"),
                 _ => assert!(matches!(result, Err(Error::Generic { .. })), "{result:?}"),
             }
         }
+        let custom = AmazonS3Builder::new()
+            .with_bucket_name("test")
+            .with_endpoint(mock.url())
+            .with_allow_http(true)
+            .with_skip_signature(true)
+            .with_copy_if_not_exists(S3CopyIfNotExists::HeaderWithStatus(
+                "x-custom-copy-if-absent".into(),
+                "true".into(),
+                StatusCode::CONFLICT,
+            ))
+            .build()
+            .unwrap();
+        mock.push_fn(|request| {
+            assert_eq!(request.headers()["x-custom-copy-if-absent"], "true");
+            Response::builder().status(409).body(String::new()).unwrap()
+        });
+        assert!(matches!(
+            custom.copy_if_not_exists(&source, &target).await,
+            Err(Error::AlreadyExists { path, .. }) if path == "target"
+        ));
         mock.shutdown().await;
     }
 

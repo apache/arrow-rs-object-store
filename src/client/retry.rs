@@ -159,9 +159,9 @@ impl RetryError {
     }
 
     #[cfg(feature = "aws-base")]
-    pub(crate) fn is_s3_conditional_conflict(&self) -> bool {
-        self.status() == Some(StatusCode::CONFLICT)
-            && self.body().and_then(s3_error_code).as_deref() == Some("ConditionalRequestConflict")
+    pub(crate) fn is_s3_missing_upload(&self) -> bool {
+        self.status() == Some(StatusCode::NOT_FOUND)
+            && self.body().and_then(s3_error_code).as_deref() == Some("NoSuchUpload")
     }
 
     pub fn error(self, store: &'static str, path: String) -> crate::Error {

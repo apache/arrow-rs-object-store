@@ -50,7 +50,7 @@ use http::header::{
     CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH,
     CONTENT_TYPE,
 };
-use http::{HeaderMap, HeaderName, Method};
+use http::{HeaderMap, HeaderName, Method, StatusCode};
 use itertools::Itertools;
 use md5::{Digest, Md5};
 use percent_encoding::{PercentEncode, utf8_percent_encode};
@@ -134,10 +134,16 @@ impl From<Error> for crate::Error {
                 source,
                 create_only: true,
                 ..
-            } if source.is_s3_conditional_conflict() => Self::Generic {
-                store: STORE,
-                source: Box::new(source),
-            },
+            } if matches!(
+                source.status(),
+                Some(StatusCode::CONFLICT | StatusCode::NOT_FOUND)
+            ) =>
+            {
+                Self::Generic {
+                    store: STORE,
+                    source: Box::new(source),
+                }
+            }
             Error::CompleteMultipartRequest { source, path, .. } => source.error(STORE, path),
             Error::DeleteObjectsRequest { source, paths } => source.error(STORE, paths.join(",")),
             _ => Self::Generic {
@@ -784,7 +790,20 @@ impl S3Client {
             request = request.with_encryption_headers();
         }
 
-        let (parts, body) = request.send().await?.into_parts();
+        let (parts, body) = match request.send().await {
+            Ok(response) => response.into_parts(),
+            Err(RequestError::Retry { source, .. })
+                if is_copy
+                    && (source.status() == Some(StatusCode::CONFLICT)
+                        || source.is_s3_missing_upload()) =>
+            {
+                return Err(crate::Error::Generic {
+                    store: STORE,
+                    source: Box::new(source),
+                });
+            }
+            Err(error) => return Err(error.into()),
+        };
         let (e_tag, checksum_sha256, checksum_crc64nvme) = if is_copy {
             let response = body
                 .bytes()
