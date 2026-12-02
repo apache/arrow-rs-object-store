@@ -109,6 +109,7 @@ pub(crate) enum Error {
     CompleteMultipartRequest {
         source: crate::client::retry::RetryError,
         path: String,
+        create_only: bool,
     },
 
     #[error("Error getting complete multipart response body: {}", source)]
@@ -129,7 +130,15 @@ pub(crate) enum Error {
 impl From<Error> for crate::Error {
     fn from(err: Error) -> Self {
         match err {
-            Error::CompleteMultipartRequest { source, path } => source.error(STORE, path),
+            Error::CompleteMultipartRequest {
+                source,
+                create_only: true,
+                ..
+            } if source.is_s3_conditional_conflict() => Self::Generic {
+                store: STORE,
+                source: Box::new(source),
+            },
+            Error::CompleteMultipartRequest { source, path, .. } => source.error(STORE, path),
             Error::DeleteObjectsRequest { source, paths } => source.error(STORE, paths.join(",")),
             _ => Self::Generic {
                 store: STORE,
@@ -755,10 +764,14 @@ impl S3Client {
 
         request = match data {
             PutPartPayload::Part(payload) => request.with_payload(payload)?,
-            PutPartPayload::Copy(path) => request.header(
-                "x-amz-copy-source",
-                &format!("{}/{}", self.config.bucket, encode_path(path)),
-            ),
+            // UploadPartCopy on directory buckets requires IAM credentials.
+            PutPartPayload::Copy(path) => request
+                .header(
+                    "x-amz-copy-source",
+                    &format!("{}/{}", self.config.bucket, encode_path(path)),
+                )
+                .with_session_creds(false)
+                .retry_error_body(true),
         };
 
         if self
@@ -863,6 +876,16 @@ impl S3Client {
             .body(body)
             .with_aws_sigv4(authorizer, None)?;
 
+        let create_only = matches!(mode, CompleteMultipartMode::Create)
+            || self
+                .config
+                .client_options
+                .get_default_headers()
+                .is_some_and(|headers| {
+                    headers
+                        .get("if-none-match")
+                        .is_some_and(|value| value == "*")
+                });
         let request = match mode {
             CompleteMultipartMode::Overwrite => request,
             CompleteMultipartMode::Create => request.header("If-None-Match", "*"),
@@ -877,6 +900,7 @@ impl S3Client {
             .map_err(|source| Error::CompleteMultipartRequest {
                 source,
                 path: location.as_ref().to_string(),
+                create_only,
             })?;
 
         let (parts, body) = response.into_parts();

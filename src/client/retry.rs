@@ -158,6 +158,12 @@ impl RetryError {
         }
     }
 
+    #[cfg(feature = "aws-base")]
+    pub(crate) fn is_s3_conditional_conflict(&self) -> bool {
+        self.status() == Some(StatusCode::CONFLICT)
+            && self.body().and_then(s3_error_code).as_deref() == Some("ConditionalRequestConflict")
+    }
+
     pub fn error(self, store: &'static str, path: String) -> crate::Error {
         match self.status() {
             Some(StatusCode::NOT_FOUND) => crate::Error::NotFound {
@@ -266,6 +272,33 @@ impl Default for RetryConfig {
 
 fn body_contains_error(response_body: &str) -> bool {
     response_body.contains("InternalError") || response_body.contains("SlowDown")
+}
+
+// DeleteObjects can legitimately return nested Error entries inside DeleteResult.
+fn s3_error_code(body: &str) -> Option<String> {
+    use quick_xml::events::Event;
+
+    let mut reader = quick_xml::Reader::from_str(body);
+    reader.config_mut().trim_text(true);
+    loop {
+        match reader.read_event().ok()? {
+            Event::Decl(_) | Event::Comment(_) | Event::PI(_) => continue,
+            Event::Start(tag) | Event::Empty(tag) if tag.local_name().as_ref() == b"Error" => {
+                #[derive(serde::Deserialize)]
+                struct ErrorCode {
+                    #[serde(rename = "Code")]
+                    code: String,
+                }
+
+                return Some(
+                    quick_xml::de::from_str::<ErrorCode>(body)
+                        .map(|response| response.code)
+                        .unwrap_or_default(),
+                );
+            }
+            _ => return None,
+        }
+    }
 }
 
 /// Combines a [`RetryableRequest`] with a [`RetryContext`]
@@ -389,7 +422,30 @@ impl RetryableRequest {
                             Err(e) => return Err(self.err(RequestError::Http(e), ctx)),
                         };
 
-                        if !body_contains_error(&body) {
+                        let error_code = s3_error_code(&body);
+                        if let Some(code) = error_code.as_deref() {
+                            match code {
+                                "PreconditionFailed" => {
+                                    return Err(self.err(
+                                        RequestError::Response {
+                                            status: StatusCode::PRECONDITION_FAILED,
+                                            body,
+                                        },
+                                        ctx,
+                                    ));
+                                }
+                                "InternalError" | "SlowDown" => {}
+                                _ => {
+                                    return Err(
+                                        self.err(RequestError::Response { body, status }, ctx)
+                                    );
+                                }
+                            }
+                        }
+
+                        if error_code.is_none()
+                            && (body.trim_start().starts_with('<') || !body_contains_error(&body))
+                        {
                             // Success response and no error, clone and return response
                             return Ok(HttpResponse::from_parts(parts, body.into()));
                         } else {
