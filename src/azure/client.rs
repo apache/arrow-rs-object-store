@@ -22,7 +22,7 @@ use crate::client::builder::HttpRequestBuilder;
 use crate::client::get::GetClient;
 use crate::client::header::{HeaderConfig, get_put_result};
 use crate::client::list::ListClient;
-use crate::client::retry::{RetryContext, RetryExt};
+use crate::client::retry::{RetryContext, RetryExt, is_throttle_code};
 use crate::client::token::{TemporaryToken, TokenCache};
 use crate::client::{
     CryptoProvider, DigestAlgorithm, GetOptionsExt, HttpClient, HttpError, HttpRequest,
@@ -97,9 +97,10 @@ pub(crate) enum Error {
         path: String,
     },
 
-    #[error("Error performing bulk delete request: {}", source)]
+    #[error("Error performing bulk delete request for {}: {}", path, source)]
     BulkDeleteRequest {
         source: crate::client::retry::RetryError,
+        path: String,
     },
 
     #[error("Error receiving bulk delete request body: {}", source)]
@@ -127,9 +128,10 @@ pub(crate) enum Error {
         reason: String,
     },
 
-    #[error("Error performing list request: {}", source)]
+    #[error("Error performing list request for prefix {}: {}", path, source)]
     ListRequest {
         source: crate::client::retry::RetryError,
+        path: String,
     },
 
     #[error("Error getting list response body: {}", source)]
@@ -168,6 +170,11 @@ impl From<Error> for crate::Error {
     fn from(err: Error) -> Self {
         match err {
             Error::GetRequest { source, path } | Error::PutRequest { source, path } => {
+                source.error(STORE, path)
+            }
+            Error::BulkDeleteRequest { source, path } | Error::ListRequest { source, path }
+                if source.is_throttled() =>
+            {
                 source.error(STORE, path)
             }
             _ => Self::Generic {
@@ -628,6 +635,12 @@ async fn parse_blob_batch_delete_body(
             _ => return Err(invalid_response("unable to parse response").into()),
         };
 
+        let error_code = part_response
+            .headers
+            .iter()
+            .find(|header| header.name.eq_ignore_ascii_case("x-ms-error-code"))
+            .and_then(|header| std::str::from_utf8(header.value).ok());
+
         match (id, part_response.code) {
             (Some(_id), Some(code)) if (200..300).contains(&code) => {}
             (Some(id), Some(404)) => {
@@ -642,12 +655,23 @@ async fn parse_blob_batch_delete_body(
                 });
             }
             (Some(id), Some(code)) => {
-                results[id] = Err(Error::DeleteFailed {
-                    path: paths[id].as_ref().to_string(),
+                let path = paths[id].as_ref().to_string();
+                let source = Error::DeleteFailed {
+                    path: path.clone(),
                     code: code.to_string(),
                     reason: part_response.reason.unwrap_or_default().to_string(),
-                }
-                .into());
+                };
+                results[id] = Err(
+                    if code == 429 || (code == 503 && error_code.is_some_and(is_throttle_code)) {
+                        crate::Error::Throttled {
+                            path,
+                            scope: crate::ThrottleScope::BatchItem,
+                            source: Box::new(source),
+                        }
+                    } else {
+                        source.into()
+                    },
+                );
             }
             (None, Some(code)) => {
                 return Err(Error::BulkDeleteRequestInvalidInput {
@@ -916,7 +940,14 @@ impl AzureClient {
             .sensitive(sensitive)
             .send()
             .await
-            .map_err(|source| Error::BulkDeleteRequest { source })?;
+            .map_err(|source| Error::BulkDeleteRequest {
+                source,
+                path: paths
+                    .iter()
+                    .map(|path| path.as_ref())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            })?;
 
         let boundary = parse_multipart_response_boundary(&batch_response)?;
 
@@ -1290,7 +1321,10 @@ impl ListClient for Arc<AzureClient> {
             .sensitive(sensitive)
             .send()
             .await
-            .map_err(|source| Error::ListRequest { source })?;
+            .map_err(|source| Error::ListRequest {
+                source,
+                path: prefix.unwrap_or_default().to_string(),
+            })?;
 
         let (parts, body) = response.into_parts();
 
@@ -1517,12 +1551,73 @@ impl std::fmt::Debug for UserDelegationKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ObjectStore;
     use crate::ObjectStoreExt;
     use crate::StaticCredentialProvider;
     use bytes::Bytes;
+    use futures_util::{StreamExt, TryStreamExt};
+    use http::StatusCode;
     use regex::bytes::Regex;
     use reqwest::Client;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn test_list_and_bulk_delete_throttles_preserve_type() {
+        let server = crate::client::mock_server::MockServer::new().await;
+        let response = || {
+            http::Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .body(String::new())
+                .unwrap()
+        };
+        server.push(response());
+        server.push(response());
+
+        let store = crate::azure::MicrosoftAzureBuilder::new()
+            .with_account("testaccount")
+            .with_container_name("testcontainer")
+            .with_allow_http(true)
+            .with_endpoint(server.url().to_string())
+            .with_skip_signature(true)
+            .with_retry(RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        let prefix = Path::from("prefix");
+        let list_error = store
+            .list(Some(&prefix))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            list_error,
+            crate::Error::Throttled {
+                path,
+                scope: crate::ThrottleScope::Request,
+                ..
+            } if path == "prefix/"
+        ));
+
+        let locations = futures_util::stream::iter(vec![Ok(Path::from("object"))]).boxed();
+        let delete_error = store
+            .delete_stream(locations)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            delete_error,
+            crate::Error::Throttled {
+                path,
+                scope: crate::ThrottleScope::Request,
+                ..
+            } if path == "object"
+        ));
+
+        server.shutdown().await;
+    }
 
     #[test]
     fn deserde_azure() {
@@ -2370,5 +2465,92 @@ Time:2018-06-14T16:46:54.6040685Z</Message></Error>\r
         assert_eq!(paths[2].as_ref(), path);
         assert_eq!("404", code);
         assert_eq!("The specified blob does not exist.", reason);
+    }
+
+    #[tokio::test]
+    async fn test_parse_blob_batch_delete_body_classifies_throttles() {
+        let boundary = "batchresponse_mixed";
+        let response_body = format!(
+            "--{boundary}\r\n\
+             Content-Type: application/http\r\n\
+             Content-ID: 0\r\n\
+             \r\n\
+             HTTP/1.1 202 Accepted\r\n\
+             \r\n\
+             --{boundary}\r\n\
+             Content-Type: application/http\r\n\
+             Content-ID: 1\r\n\
+             \r\n\
+             HTTP/1.1 404 Not Found\r\n\
+             x-ms-error-code: BlobNotFound\r\n\
+             \r\n\
+             --{boundary}\r\n\
+             Content-Type: application/http\r\n\
+             Content-ID: 2\r\n\
+             \r\n\
+             HTTP/1.1 429 Too Many Requests\r\n\
+             \r\n\
+             --{boundary}\r\n\
+             Content-Type: application/http\r\n\
+             Content-ID: 3\r\n\
+             \r\n\
+             HTTP/1.1 503 Service Unavailable\r\n\
+             x-ms-error-code: ServerBusy\r\n\
+             \r\n\
+             --{boundary}\r\n\
+             Content-Type: application/http\r\n\
+             Content-ID: 4\r\n\
+             \r\n\
+             HTTP/1.1 503 Service Unavailable\r\n\
+             x-ms-error-code: InternalError\r\n\
+             \r\n\
+             --{boundary}--\r\n"
+        );
+        let paths = [
+            Path::from("ok"),
+            Path::from("missing"),
+            Path::from("rate-limited"),
+            Path::from("busy"),
+            Path::from("unavailable"),
+        ];
+
+        let results =
+            parse_blob_batch_delete_body(Bytes::from(response_body), boundary.to_string(), &paths)
+                .await
+                .unwrap();
+
+        assert_eq!(results.len(), paths.len());
+        assert_eq!(results[0].as_ref().unwrap(), &paths[0]);
+        assert!(matches!(
+            results[1].as_ref().unwrap_err(),
+            crate::Error::NotFound { path, .. } if path == paths[1].as_ref()
+        ));
+        assert!(matches!(
+            results[2].as_ref().unwrap_err(),
+            crate::Error::Throttled {
+                path,
+                scope: crate::ThrottleScope::BatchItem,
+                ..
+            } if path == paths[2].as_ref()
+        ));
+        assert!(matches!(
+            results[3].as_ref().unwrap_err(),
+            crate::Error::Throttled {
+                path,
+                scope: crate::ThrottleScope::BatchItem,
+                ..
+            } if path == paths[3].as_ref()
+        ));
+
+        let crate::Error::Generic { source, .. } = results[4].as_ref().unwrap_err() else {
+            panic!("an ordinary 503 must not be classified as throttling")
+        };
+        let Error::DeleteFailed { path, code, reason } = source.downcast_ref::<Error>().unwrap()
+        else {
+            panic!("generic source must preserve the per-object error")
+        };
+        assert_eq!(path, paths[4].as_ref());
+        assert_eq!(code, "503");
+        assert_eq!(reason, "Service Unavailable");
     }
 }

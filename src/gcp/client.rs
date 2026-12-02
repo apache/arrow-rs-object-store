@@ -57,9 +57,10 @@ static VERSION_MATCH: HeaderName = HeaderName::from_static("x-goog-if-generation
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
-    #[error("Error performing list request: {}", source)]
+    #[error("Error performing list request for prefix {}: {}", path, source)]
     ListRequest {
         source: crate::client::retry::RetryError,
+        path: String,
     },
 
     #[error("Error getting list response body: {}", source)]
@@ -97,9 +98,10 @@ enum Error {
     #[error("Version required for conditional update")]
     MissingVersion,
 
-    #[error("Error performing complete multipart request: {}", source)]
+    #[error("Error performing complete multipart request for {}: {}", path, source)]
     CompleteMultipartRequest {
         source: crate::client::retry::RetryError,
+        path: String,
     },
 
     #[error("Error getting complete multipart response body: {}", source)]
@@ -124,6 +126,12 @@ impl From<Error> for crate::Error {
     fn from(err: Error) -> Self {
         match err {
             Error::GetRequest { source, path } | Error::Request { source, path } => {
+                source.error(STORE, path)
+            }
+            Error::ListRequest { source, path } if source.is_throttled() => {
+                source.error(STORE, path)
+            }
+            Error::CompleteMultipartRequest { source, path } if source.is_throttled() => {
                 source.error(STORE, path)
             }
             _ => Self::Generic {
@@ -543,7 +551,10 @@ impl GoogleCloudStorageClient {
             .idempotent(true)
             .send()
             .await
-            .map_err(|source| Error::CompleteMultipartRequest { source })?;
+            .map_err(|source| Error::CompleteMultipartRequest {
+                source,
+                path: path.to_string(),
+            })?;
 
         let (parts, body) = response.into_parts();
 
@@ -711,7 +722,10 @@ impl ListClient for Arc<GoogleCloudStorageClient> {
             .with_bearer_auth(credential.as_deref())
             .send_retry(&self.config.retry_config)
             .await
-            .map_err(|source| Error::ListRequest { source })?;
+            .map_err(|source| Error::ListRequest {
+                source,
+                path: prefix.unwrap_or_default().to_string(),
+            })?;
 
         let (parts, body) = response.into_parts();
 
@@ -732,5 +746,69 @@ impl ListClient for Arc<GoogleCloudStorageClient> {
             result,
             page_token: token,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ObjectStore;
+    use crate::client::mock_server::MockServer;
+    use crate::gcp::GoogleCloudStorageBuilder;
+    use futures_util::TryStreamExt;
+    use http::Response;
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn test_list_and_multipart_throttles_preserve_type() {
+        let mock = MockServer::new().await;
+        let response = || {
+            Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .body(String::new())
+                .unwrap()
+        };
+        mock.push(response());
+        mock.push(response());
+
+        let store = GoogleCloudStorageBuilder::new()
+            .with_bucket_name("test-bucket")
+            .with_base_url(mock.url())
+            .with_skip_signature(true)
+            .with_retry(RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        let prefix = Path::from("prefix");
+        let list_error = store
+            .list(Some(&prefix))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            list_error,
+            crate::Error::Throttled { path, .. } if path == "prefix/"
+        ));
+
+        let multipart_id = "upload-id".to_string();
+        let multipart_error = store
+            .client
+            .multipart_complete(
+                &Path::from("object"),
+                &multipart_id,
+                vec![PartId {
+                    content_id: "part-etag".to_string(),
+                }],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            multipart_error,
+            crate::Error::Throttled { path, .. } if path == "object"
+        ));
+
+        mock.shutdown().await;
     }
 }

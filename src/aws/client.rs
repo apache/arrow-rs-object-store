@@ -27,7 +27,7 @@ use crate::client::get::GetClient;
 use crate::client::header::{HeaderConfig, get_etag};
 use crate::client::header::{get_put_result, get_version};
 use crate::client::list::ListClient;
-use crate::client::retry::{RetryContext, RetryExt};
+use crate::client::retry::{RetryContext, RetryExt, is_throttle_code};
 use crate::client::s3::{
     CompleteMultipartUpload, CompleteMultipartUploadResult, CopyPartResult,
     InitiateMultipartUploadResult, ListResponse, PartMetadata,
@@ -94,9 +94,10 @@ pub(crate) enum Error {
         source: Box<dyn std::error::Error + Send + Sync + 'static>,
     },
 
-    #[error("Error performing list request: {}", source)]
+    #[error("Error performing list request for prefix {}: {}", path, source)]
     ListRequest {
         source: crate::client::retry::RetryError,
+        path: String,
     },
 
     #[error("Error getting list response body: {}", source)]
@@ -131,6 +132,16 @@ impl From<Error> for crate::Error {
         match err {
             Error::CompleteMultipartRequest { source, path } => source.error(STORE, path),
             Error::DeleteObjectsRequest { source, paths } => source.error(STORE, paths.join(",")),
+            Error::DeleteFailed {
+                ref path, ref code, ..
+            } if is_throttle_code(code) => Self::Throttled {
+                path: path.clone(),
+                scope: crate::ThrottleScope::BatchItem,
+                source: Box::new(err),
+            },
+            Error::ListRequest { source, path } if source.is_throttled() => {
+                source.error(STORE, path)
+            }
             _ => Self::Generic {
                 store: STORE,
                 source: Box::new(err),
@@ -1020,7 +1031,10 @@ impl ListClient for Arc<S3Client> {
             .with_aws_sigv4(authorizer, None)?
             .send_retry(&self.config.retry_config)
             .await
-            .map_err(|source| Error::ListRequest { source })?;
+            .map_err(|source| Error::ListRequest {
+                source,
+                path: prefix.unwrap_or_default().to_string(),
+            })?;
 
         let (parts, body) = response.into_parts();
 
@@ -1060,6 +1074,7 @@ mod tests {
     use crate::client::retry::RetryContext;
     use futures_util::{StreamExt, TryStreamExt};
     use http::Response;
+    use http::StatusCode;
     use http::header::{AUTHORIZATION, CONTENT_LENGTH};
     use hyper::Request;
     use hyper::body::Incoming;
@@ -1210,6 +1225,70 @@ mod tests {
         mock.shutdown().await;
     }
 
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn test_bulk_delete_classifies_per_object_throttles() {
+        let mock = MockServer::new().await;
+        mock.push(Response::builder()
+            .status(200)
+            .body(
+                "<DeleteResult>\
+                 <Deleted><Key>ok</Key></Deleted>\
+                 <Error><Key>slow</Key><Code>SlowDown</Code><Message>reduce request rate</Message></Error>\
+                 <Error><Key>denied</Key><Code>AccessDenied</Code><Message>access denied</Message></Error>\
+                 </DeleteResult>"
+                    .to_string(),
+            )
+            .unwrap());
+
+        let config = default_headers_config(&mock);
+        let client = S3Client::new(config, HttpClient::new(reqwest::Client::new()));
+        let paths = vec![Path::from("ok"), Path::from("slow"), Path::from("denied")];
+        let results = client.bulk_delete_request(paths.clone()).await.unwrap();
+
+        assert_eq!(results.len(), paths.len());
+        assert_eq!(results[0].as_ref().unwrap(), &paths[0]);
+
+        let crate::Error::Throttled {
+            path,
+            scope,
+            source,
+        } = results[1].as_ref().unwrap_err()
+        else {
+            panic!("SlowDown must be classified as throttling")
+        };
+        assert_eq!(path, paths[1].as_ref());
+        assert_eq!(*scope, crate::ThrottleScope::BatchItem);
+        let Error::DeleteFailed {
+            path,
+            code,
+            message,
+        } = source.downcast_ref::<Error>().unwrap()
+        else {
+            panic!("throttle source must preserve the per-object error")
+        };
+        assert_eq!(path, paths[1].as_ref());
+        assert_eq!(code, "SlowDown");
+        assert_eq!(message, "reduce request rate");
+
+        let crate::Error::Generic { source, .. } = results[2].as_ref().unwrap_err() else {
+            panic!("ordinary per-object failures must stay generic")
+        };
+        let Error::DeleteFailed {
+            path,
+            code,
+            message,
+        } = source.downcast_ref::<Error>().unwrap()
+        else {
+            panic!("generic source must preserve the per-object error")
+        };
+        assert_eq!(path, paths[2].as_ref());
+        assert_eq!(code, "AccessDenied");
+        assert_eq!(message, "access denied");
+
+        mock.shutdown().await;
+    }
+
     /// `(method, path, query)` captured for assertion outside the mock closure.
     ///
     /// `MockServer` swallows panics raised inside its response handler (the
@@ -1240,6 +1319,47 @@ mod tests {
             .with_disable_bulk_delete(disable_bulk_delete)
             .build()
             .unwrap()
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn test_list_throttle_preserves_type() {
+        let mock = MockServer::new().await;
+        mock.push(
+            Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .body(String::new())
+                .unwrap(),
+        );
+
+        let store = AmazonS3Builder::new()
+            .with_endpoint(mock.url())
+            .with_bucket_name("test-bucket")
+            .with_region("us-east-1")
+            .with_allow_http(true)
+            .with_skip_signature(true)
+            .with_retry(RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        let prefix = Path::from("prefix");
+        let error = store
+            .list(Some(&prefix))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+
+        let error_debug = format!("{error:?}");
+        assert!(
+            matches!(
+                error,
+                crate::Error::Throttled { path, .. } if path == "prefix/"
+            ),
+            "{error_debug}"
+        );
+        mock.shutdown().await;
     }
 
     #[tokio::test]
