@@ -140,4 +140,101 @@ mod tests {
         assert_eq!(Duration::parse("60 s").unwrap(), duration);
         assert_eq!(Duration::parse("60s").unwrap(), duration)
     }
+
+    #[test]
+    fn test_parse_duration_formats() {
+        let cases = [
+            ("0", Duration::ZERO),
+            ("0s", Duration::ZERO),
+            ("  5s\n", Duration::from_secs(5)),
+            ("1.5s", Duration::from_millis(1500)),
+            ("500ms", Duration::from_millis(500)),
+            ("500msec", Duration::from_millis(500)),
+            ("10us", Duration::from_micros(10)),
+            ("10µs", Duration::from_micros(10)),
+            ("5ns", Duration::from_nanos(5)),
+            ("2 mins", Duration::from_secs(120)),
+            ("1h 30m", Duration::from_secs(5400)),
+            ("1h30m", Duration::from_secs(5400)),
+            ("1.5h", Duration::from_secs(5400)),
+            ("3 hrs", Duration::from_secs(10800)),
+            ("1d", Duration::from_secs(86_400)),
+            ("2 days", Duration::from_secs(172_800)),
+            ("1 day 2 hours", Duration::from_secs(93_600)),
+            ("3 weeks", Duration::from_secs(1_814_400)),
+            ("1month", Duration::from_secs(2_630_016)),
+            ("1y", Duration::from_secs(31_557_600)),
+            (
+                "1y 2months 3w 4d 5h 6m 7s 8ms",
+                Duration::new(38_995_999, 8_000_000),
+            ),
+            ("18446744073709551615s", Duration::from_secs(u64::MAX)),
+            ("1M", Duration::from_secs(2_630_016)),
+            ("1y 1M", Duration::from_secs(34_187_616)),
+            ("0.5d", Duration::from_secs(43_200)),
+            ("1.5months", Duration::from_secs(3_945_024)),
+            ("2 weeks 1.5d", Duration::from_secs(1_339_200)),
+            ("1.5h 30m", Duration::from_secs(7_200)),
+            ("1s 1h", Duration::from_secs(3_601)),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(Duration::parse(input).unwrap(), expected, "{input}");
+        }
+
+        for input in [
+            "",
+            "5",
+            "s",
+            "-5s",
+            "-1d",
+            "5 S",
+            "PT5S",
+            "1d -1h",
+            "1.s",
+            ".5s",
+            "1.5ns",
+            "1h,30m",
+            "18446744073709551616s",
+        ] {
+            assert!(Duration::parse(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn test_fmt_duration_roundtrip() {
+        let cases = [
+            (Duration::ZERO, "0s"),
+            (Duration::from_nanos(5), "5ns"),
+            (Duration::from_micros(10), "10us"),
+            (Duration::from_millis(500), "500ms"),
+            (Duration::new(1, 2_003_004), "1s 2ms 3us 4ns"),
+            (Duration::from_millis(1500), "1s 500ms"),
+            (Duration::from_secs(30), "30s"),
+            (Duration::from_secs(90), "1m 30s"),
+            (Duration::from_secs(300), "5m"),
+            (Duration::from_secs(5400), "1h 30m"),
+            (Duration::from_secs(86_400), "1day"),
+            (Duration::from_secs(90_061), "1day 1h 1m 1s"),
+            (Duration::from_secs(172_800), "2days"),
+            (Duration::from_secs(604_800), "7days"),
+            (Duration::from_secs(2_630_016), "1month"),
+            (Duration::from_secs(5_260_032), "2months"),
+            (Duration::from_secs(31_557_600), "1year"),
+            (Duration::from_secs(34_187_616), "1year 1month"),
+            (Duration::from_secs(63_115_200), "2years"),
+            (
+                Duration::from_secs(u64::MAX),
+                "584542046090years 7months 15days 17h 5m 3s",
+            ),
+        ];
+        for (duration, expected) in cases {
+            let formatted = fmt_duration(&ConfigValue::Parsed(duration));
+            assert_eq!(formatted, expected);
+            assert_eq!(Duration::parse(&formatted).unwrap(), duration);
+        }
+
+        // Unparsed values are returned as provided
+        let deferred = ConfigValue::Deferred("1 day".to_string());
+        assert_eq!(fmt_duration(&deferred), "1 day");
+    }
 }
