@@ -208,6 +208,50 @@ mod tests {
             // whitespace is permitted within a number
             ("1 0s", Duration::from_secs(10), "10s"),
             ("1 .5s", Duration::from_millis(1500), "1s 500ms"),
+            ("1. 5s", Duration::from_millis(1500), "1s 500ms"),
+            ("1.5 5s", Duration::from_millis(1550), "1s 550ms"),
+            ("0 0h", Duration::ZERO, "0s"),
+            ("1 h 30 m", Duration::from_secs(5400), "1h 30m"),
+            ("1h\t30m", Duration::from_secs(5400), "1h 30m"),
+            ("007s", Duration::from_secs(7), "7s"),
+            ("500ms 500ms", Duration::from_secs(1), "1s"),
+            // fractions
+            ("1.0us", Duration::from_micros(1), "1us"),
+            ("0.0000000001m", Duration::from_nanos(6), "6ns"),
+            (
+                "0.5y",
+                Duration::from_secs(15_778_800),
+                "5months 30days 10h 12m",
+            ),
+            // longest fractions accepted
+            ("1.5000000000s", Duration::from_millis(1500), "1s 500ms"),
+            ("1.0000000000000000000s", Duration::from_secs(1), "1s"),
+            // largest values of small units accepted
+            (
+                "18446744073709ms",
+                Duration::new(18_446_744_073, 709_000_000),
+                "584years 6months 15days 8h 12m 57s 709ms",
+            ),
+            (
+                "18446744073709551us",
+                Duration::new(18_446_744_073, 709_551_000),
+                "584years 6months 15days 8h 12m 57s 709ms 551us",
+            ),
+            (
+                "18446744073709551615ns",
+                Duration::new(18_446_744_073, 709_551_615),
+                "584years 6months 15days 8h 12m 57s 709ms 551us 615ns",
+            ),
+            (
+                "18446744073709551615ns 1ns",
+                Duration::new(18_446_744_073, 709_551_616),
+                "584years 6months 15days 8h 12m 57s 709ms 551us 616ns",
+            ),
+            (
+                "18446744073709551615s 999ms",
+                Duration::new(u64::MAX, 999_000_000),
+                "584542046090years 7months 15days 17h 5m 3s 999ms",
+            ),
             (
                 "18446744073709551615s",
                 Duration::from_secs(u64::MAX),
@@ -247,7 +291,24 @@ mod tests {
             "1h, 30m",
             "1mo",
             "+5s",
+            // "0" is only accepted without a unit when it is the entire input
             "0 ",
+            " 0",
+            "0\n",
+            "5 s 5",
+            // Greek mu (U+03BC) rather than the micro sign (U+00B5)
+            "1μs",
+            // nanoseconds can not have a fraction
+            "1.0ns",
+            // fractions that are too long
+            "1.50000000000s",
+            "0.5000000000000y",
+            "1.00000000000000000000s",
+            // values of small units that are too large
+            "18446744073710ms",
+            "18446744073709552us",
+            "18446744073709551616ns",
+            "1ns 18446744073709551615ns",
             // fractions that are not a whole number of seconds
             "0.1M",
             "0.0001h",
