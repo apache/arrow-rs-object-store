@@ -2245,6 +2245,16 @@ impl Eq for RenameOptions {}
 /// A specialized `Result` for object store-related errors
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// Identifies where an object-store throttle response applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ThrottleScope {
+    /// The storage service rejected the whole request.
+    Request,
+    /// A successful batch response rejected one object operation.
+    BatchItem,
+}
+
 /// A specialized `Error` for object store-related errors
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -2354,6 +2364,22 @@ pub enum Error {
     Unauthenticated {
         /// The path to the file
         path: String,
+        /// The wrapped error
+        source: Box<dyn std::error::Error + Send + Sync + 'static>,
+    },
+
+    /// Error when the object store explicitly asks the caller to reduce its
+    /// request rate and the request completes without success.
+    ///
+    /// This includes HTTP 429 and structured provider throttle responses. A
+    /// bodyless HTTP 503 remains a generic error because it carries no explicit
+    /// throttle signal.
+    #[error("The object store throttled the request for path {}: {}", path, source)]
+    Throttled {
+        /// The object path, list prefix, or batch context associated with the request
+        path: String,
+        /// Whether throttling applies to the request or to one batch item
+        scope: ThrottleScope,
         /// The wrapped error
         source: Box<dyn std::error::Error + Send + Sync + 'static>,
     },

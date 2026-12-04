@@ -158,7 +158,30 @@ impl RetryError {
         }
     }
 
+    /// Returns true when the response explicitly identifies throttling.
+    pub(crate) fn is_throttled(&self) -> bool {
+        match self.inner() {
+            RequestError::Status {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                ..
+            } => true,
+            RequestError::Status {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                body: Some(body),
+            }
+            | RequestError::Response { body, .. } => body_contains_throttle_code(body),
+            _ => false,
+        }
+    }
+
     pub fn error(self, store: &'static str, path: String) -> crate::Error {
+        if self.is_throttled() {
+            return crate::Error::Throttled {
+                path,
+                scope: crate::ThrottleScope::Request,
+                source: Box::new(self),
+            };
+        }
         match self.status() {
             Some(StatusCode::NOT_FOUND) => crate::Error::NotFound {
                 path,
@@ -190,6 +213,79 @@ impl RetryError {
             },
         }
     }
+}
+
+const THROTTLE_CODES: [&str; 2] = ["slowdown", "serverbusy"];
+
+/// Returns true when a structured provider error code identifies throttling.
+#[cfg(any(feature = "aws-base", feature = "azure-base"))]
+pub(crate) fn is_throttle_code(code: &str) -> bool {
+    THROTTLE_CODES
+        .iter()
+        .any(|expected| code.eq_ignore_ascii_case(expected))
+}
+
+/// Returns true when an XML or JSON `Code` value identifies throttling.
+fn body_contains_throttle_code(body: &str) -> bool {
+    let normalized = body.to_ascii_lowercase();
+    THROTTLE_CODES
+        .iter()
+        .any(|code| xml_code_is(&normalized, code) || json_code_is(&normalized, code))
+}
+
+fn xml_code_is(mut body: &str, expected: &str) -> bool {
+    loop {
+        let code = body.find("<code>");
+        let ignored = [("<!--", "-->"), ("<![cdata[", "]]>")]
+            .into_iter()
+            .filter_map(|(start, end)| body.find(start).map(|position| (position, start, end)))
+            .min_by_key(|(position, _, _)| *position);
+
+        if let Some((position, start, end)) =
+            ignored.filter(|(position, _, _)| code.is_none_or(|code| *position < code))
+        {
+            let ignored = &body[position + start.len()..];
+            let Some(end_position) = ignored.find(end) else {
+                return false;
+            };
+            body = &ignored[end_position + end.len()..];
+            continue;
+        }
+
+        let Some(start) = code else {
+            return false;
+        };
+        let value = &body[start + "<code>".len()..];
+        let Some(end) = value.find("</code>") else {
+            return false;
+        };
+        if value[..end].trim() == expected {
+            return true;
+        }
+        body = &value[end + "</code>".len()..];
+    }
+}
+
+fn json_code_is(mut body: &str, expected: &str) -> bool {
+    while let Some(start) = body.find("\"code\"") {
+        let value = body[start + "\"code\"".len()..].trim_start();
+        let Some(value) = value.strip_prefix(':').map(str::trim_start) else {
+            body = &body[start + "\"code\"".len()..];
+            continue;
+        };
+        let Some(value) = value.strip_prefix('"') else {
+            body = value;
+            continue;
+        };
+        let Some(end) = value.find('"') else {
+            return false;
+        };
+        if value[..end].trim() == expected {
+            return true;
+        }
+        body = &value[end + 1..];
+    }
+    false
 }
 
 impl From<RetryError> for std::io::Error {
@@ -264,7 +360,15 @@ impl Default for RetryConfig {
     }
 }
 
+// S3 can embed errors in HTTP 200 responses. Preserve broad retry matching,
+// but expose `Error::Throttled` only for structured throttle codes.
 fn body_contains_error(response_body: &str) -> bool {
+    // A successful DeleteObjects response may contain per-object Error elements.
+    // Let the S3 client classify SlowDown entries instead of retrying the whole
+    // batch, while preserving the existing retry for embedded InternalError.
+    if response_body.contains("<DeleteResult") {
+        return response_body.contains("InternalError");
+    }
     response_body.contains("InternalError") || response_body.contains("SlowDown")
 }
 
@@ -435,6 +539,9 @@ impl RetryableRequest {
                                     status,
                                     body: Some(body),
                                 },
+                                Err(_) if status == StatusCode::TOO_MANY_REQUESTS => {
+                                    RequestError::Status { status, body: None }
+                                }
                                 Err(e) => RequestError::Http(e),
                             };
                             return Err(self.err(source, ctx));
@@ -527,6 +634,7 @@ impl RetryExt for HttpRequestBuilder {
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 mod tests {
+    use super::{RetryError, RetryErrorImpl};
     use crate::RetryConfig;
     use crate::client::mock_server::MockServer;
     use crate::client::retry::{RequestError, RetryContext, RetryExt, body_contains_error};
@@ -550,6 +658,130 @@ mod tests {
     use std::time::Duration;
     use tokio::net::TcpListener;
     use tokio::time::timeout;
+
+    fn terminal_error(inner: RequestError) -> RetryError {
+        RetryError(Box::new(RetryErrorImpl {
+            method: Some(Method::GET),
+            uri: Some("https://example.invalid/object".parse().unwrap()),
+            retries: 3,
+            max_retries: 3,
+            elapsed: Duration::from_secs(1),
+            retry_timeout: Duration::from_secs(10),
+            inner,
+        }))
+    }
+
+    fn terminal_response_error(status: StatusCode, body: Option<&str>) -> RetryError {
+        terminal_error(RequestError::Status {
+            status,
+            body: body.map(str::to_owned),
+        })
+    }
+
+    fn assert_throttled(error: crate::Error, expected_path: &str) {
+        match error {
+            crate::Error::Throttled {
+                path,
+                scope,
+                source,
+            } => {
+                assert_eq!(path, expected_path);
+                assert_eq!(scope, crate::ThrottleScope::Request);
+                assert!(source.downcast_ref::<RetryError>().is_some());
+            }
+            other => panic!("expected throttled error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_terminal_throttle_error_mapping() {
+        let cases = [
+            (StatusCode::TOO_MANY_REQUESTS, None),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("<Error><Code>SlowDown</Code></Error>"),
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("<Error><Code> ServerBusy </Code></Error>"),
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some(r#"{ "code": "SlowDown" }"#),
+            ),
+        ];
+
+        for (status, body) in cases {
+            let error = terminal_response_error(status, body).error("test", "object".into());
+            assert_throttled(error, "object");
+        }
+
+        let embedded = terminal_error(RequestError::Response {
+            status: StatusCode::OK,
+            body: "<Error><Code>SlowDown</Code></Error>".into(),
+        })
+        .error("test", "object".into());
+        assert_throttled(embedded, "object");
+    }
+
+    #[test]
+    fn test_non_throttle_error_mapping_remains_generic() {
+        let cases = [
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                None,
+                "bodyless service unavailable",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("temporary outage"),
+                "plain service unavailable",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("the service did not return the SlowDown error code"),
+                "message text is not an error code",
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some("<Error><Code>SlowDown</Code></Error>"),
+                "non-503 response",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("<Error><Code>Slow Down</Code></Error>"),
+                "whitespace inside an error code",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("<!-- <Code>SlowDown</Code> -->"),
+                "error code inside an XML comment",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("<!-- <Code>Other</Code><Code>SlowDown</Code> -->"),
+                "second error code inside an XML comment",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("<![CDATA[<Code>SlowDown</Code>]]>"),
+                "error code inside XML CDATA",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some(r#"{ "code": "Slow Down" }"#),
+                "whitespace inside a JSON error code",
+            ),
+        ];
+
+        for (status, body, description) in cases {
+            let error = terminal_response_error(status, body).error("test", "object".into());
+            assert!(
+                matches!(error, crate::Error::Generic { .. }),
+                "{description}: {error:?}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn test_invalid_request_no_retry() {
@@ -597,6 +829,12 @@ mod tests {
         // Example success response from https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
         let success_response = "<CopyObjectResult><LastModified>2009-10-12T17:50:30.000Z</LastModified><ETag>\"9b2cf535f27731c974343645a3985328\"</ETag></CopyObjectResult>";
         assert!(!body_contains_error(success_response));
+
+        let partial_delete = "<DeleteResult><Deleted><Key>ok</Key></Deleted><Error><Key>slow</Key><Code>SlowDown</Code></Error></DeleteResult>";
+        assert!(!body_contains_error(partial_delete));
+
+        let partial_internal_error = "<DeleteResult><Error><Key>failed</Key><Code>InternalError</Code></Error></DeleteResult>";
+        assert!(body_contains_error(partial_internal_error));
     }
 
     #[cfg(feature = "reqwest")]
@@ -909,7 +1147,7 @@ mod tests {
 
     #[cfg(feature = "reqwest")]
     #[tokio::test]
-    async fn test_503_error_body_captured() {
+    async fn test_throttle_error_mapping_from_http_responses() {
         let mock = MockServer::new().await;
 
         let retry = RetryConfig {
@@ -937,7 +1175,41 @@ mod tests {
 
         assert_eq!(e.status().unwrap(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(e.body(), Some(slowdown_body));
-        assert!(e.body().unwrap().contains("SlowDown"));
+        assert_throttled(e.error("test", "slowdown".into()), "slowdown");
+
+        // A 429 is an explicit throttle even if its body is not valid UTF-8.
+        mock.push(
+            Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .body(vec![0xFF])
+                .unwrap(),
+        );
+        let e = client
+            .request(Method::GET, mock.url())
+            .send_retry(&retry)
+            .await
+            .unwrap_err();
+        assert_eq!(e.status(), Some(StatusCode::TOO_MANY_REQUESTS));
+        assert!(matches!(e.inner(), RequestError::Status { body: None, .. }));
+        assert_throttled(e.error("test", "rate-limited".into()), "rate-limited");
+
+        // S3 can return a SlowDown error in an otherwise successful response.
+        mock.push(
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(slowdown_body.to_string())
+                .unwrap(),
+        );
+        let e = client
+            .request(Method::POST, mock.url())
+            .retryable(&retry)
+            .idempotent(true)
+            .retry_error_body(true)
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(e.status(), Some(StatusCode::OK));
+        assert_throttled(e.error("test", "embedded".into()), "embedded");
 
         mock.shutdown().await
     }
