@@ -29,7 +29,7 @@ use crate::config::ConfigValue;
 use crate::{ClientConfigKey, ClientOptions, Result, RetryConfig, StaticCredentialProvider};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
-use http::header::{HeaderMap, HeaderValue};
+use http::header::{HeaderMap, HeaderValue, IF_MATCH, IF_NONE_MATCH};
 use itertools::Itertools;
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
@@ -1266,6 +1266,15 @@ impl AmazonS3Builder {
                 // https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-express-Regions-and-Zones.html
                 let endpoint = format!("https://{bucket}.s3express-{zone}.{region}.amazonaws.com");
 
+                // Object preconditions apply to the operation using the
+                // credentials, never to CreateSession itself.
+                let mut session_options = self.client_options.clone();
+                if let Some(mut headers) = session_options.get_default_headers().cloned() {
+                    headers.remove(IF_MATCH);
+                    headers.remove(IF_NONE_MATCH);
+                    session_options = session_options.with_default_headers(headers);
+                }
+
                 let session = Arc::new(
                     TokenCredentialProvider::new(
                         SessionProvider {
@@ -1274,7 +1283,7 @@ impl AmazonS3Builder {
                             credentials: Arc::clone(&credentials),
                             crypto: self.crypto.clone(),
                         },
-                        http.connect(&self.client_options)?,
+                        http.connect(&session_options)?,
                         self.retry_config.clone(),
                     )
                     .with_min_ttl(Duration::from_secs(60)), // Credentials only valid for 5 minutes
