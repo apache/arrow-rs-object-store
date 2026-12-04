@@ -1870,7 +1870,17 @@ impl GetResult {
                 })
                 .await
             }
-            GetResultPayload::Stream(s) => collect_bytes(s, Some(len)).await,
+            GetResultPayload::Stream(s) => {
+                let bytes = collect_bytes(s, Some(len)).await?;
+                let actual = bytes.len() as u64;
+                if actual != len {
+                    return Err(Error::Generic {
+                        store: "GetResult",
+                        source: format!("expected {len} bytes, got {actual}").into(),
+                    });
+                }
+                Ok(bytes)
+            }
         }
     }
 

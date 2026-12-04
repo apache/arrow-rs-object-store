@@ -592,6 +592,65 @@ mod http_tests {
 
     #[cfg(feature = "reqwest")]
     #[tokio::test]
+    async fn test_get_range_body_length() {
+        let mock = MockServer::new().await;
+        let store = HttpBuilder::new()
+            .with_client_options(ClientOptions::new().with_allow_http(true))
+            .with_url(mock.url())
+            .build()
+            .unwrap();
+        let path = Path::from("test");
+
+        // A transport error triggers a retry. The retry covers the original range
+        // but ends cleanly after five bytes, without a Content-Length header.
+        mock.push(
+            Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(CONTENT_RANGE, "bytes 0-9/10")
+                .header(CONTENT_LENGTH, 10)
+                .header(ETAG, "abc")
+                .body(Chunked::new(vec![Ok(Bytes::from_static(b"he")), Err(())]))
+                .unwrap(),
+        );
+        mock.push_fn(|req| {
+            assert_eq!(req.headers()[RANGE], "bytes=2-9");
+            Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(CONTENT_RANGE, "bytes 0-9/10")
+                .header(ETAG, "abc")
+                .body(Chunked::new(vec![Ok(Bytes::from_static(b"hello"))]))
+                .unwrap()
+        });
+        let err = store.get_range(&path, 0..10).await.unwrap_err();
+        assert!(
+            err.to_string().contains("expected 10 bytes, got 5"),
+            "{err}"
+        );
+
+        // The first response can also have a complete HTTP body whose length
+        // disagrees with Content-Range.
+        for body in ["ab", "abc", "abcd"] {
+            mock.push(
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(CONTENT_RANGE, "bytes 5-7/10")
+                    .header(CONTENT_LENGTH, body.len())
+                    .body(body.to_string())
+                    .unwrap(),
+            );
+            let result = store.get_range(&path, 5..8).await;
+            if body.len() == 3 {
+                assert_eq!(result.unwrap().as_ref(), b"abc");
+            } else {
+                let err = result.unwrap_err();
+                let message = format!("expected 3 bytes, got {}", body.len());
+                assert!(err.to_string().contains(&message), "{err}");
+            }
+        }
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
     async fn test_stream_retry() {
         let mock = MockServer::new().await;
         let retry = RetryConfig {
@@ -719,15 +778,15 @@ mod http_tests {
 
             Response::builder()
                 .status(StatusCode::PARTIAL_CONTENT)
-                .header(CONTENT_LENGTH, 3)
+                .header(CONTENT_LENGTH, 4)
                 .header(ETAG, "123")
                 .header(CONTENT_RANGE, "bytes 6-9/10")
-                .body("123".to_string())
+                .body("1234".to_string())
                 .unwrap()
         });
 
         let ret = store.get(&path).await.unwrap().bytes().await.unwrap();
-        assert_eq!(ret.as_ref(), b"banana123");
+        assert_eq!(ret.as_ref(), b"banana1234");
 
         // Should retry multiple times
         mock.push(
