@@ -30,7 +30,7 @@ use crate::gcp::{GcpCredential, GcpCredentialProvider, GcpSigningCredentialProvi
 use crate::list::{PaginatedListOptions, PaginatedListResult};
 use crate::multipart::PartId;
 use crate::path::Path;
-use crate::util::hex_encode;
+use crate::util::{STRICT_ENCODE_SET, STRICT_PATH_ENCODE_SET, hex_encode};
 use crate::{
     Attribute, Attributes, ClientOptions, CopyMode, GetOptions, ListResult, MultipartId, PutMode,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, Result, RetryConfig,
@@ -52,6 +52,7 @@ const VERSION_HEADER: &str = "x-goog-generation";
 const DEFAULT_CONTENT_TYPE: &str = "application/octet-stream";
 const USER_DEFINED_METADATA_HEADER_PREFIX: &str = "x-goog-meta-";
 const STORAGE_CLASS: &str = "x-goog-storage-class";
+const STORED_CONTENT_LENGTH_HEADER: &str = "x-goog-stored-content-length";
 
 static VERSION_MATCH: HeaderName = HeaderName::from_static("x-goog-if-generation-match");
 
@@ -155,7 +156,14 @@ pub(crate) struct GoogleCloudStorageConfig {
 
 impl GoogleCloudStorageConfig {
     pub(crate) fn path_url(&self, path: &Path) -> String {
-        format!("{}/{}/{}", self.base_url, self.bucket_name, path)
+        let bucket = utf8_percent_encode(&self.bucket_name, &STRICT_ENCODE_SET);
+        let path = utf8_percent_encode(path.as_ref(), &STRICT_PATH_ENCODE_SET);
+        format!(
+            "{}/{}/{}",
+            self.base_url.trim_end_matches('/'),
+            bucket,
+            path
+        )
     }
 
     pub(crate) async fn get_credential(&self) -> Result<Option<Arc<GcpCredential>>> {
@@ -234,10 +242,10 @@ impl Request<'_> {
     }
 
     async fn send(self) -> Result<HttpResponse> {
-        let credential = self.config.credentials.get_credential().await?;
+        let credential = self.config.get_credential().await?;
         let resp = self
             .builder
-            .bearer_auth(&credential.bearer)
+            .with_bearer_auth(credential.as_deref())
             .retryable(&self.config.retry_config)
             .idempotent(self.idempotent)
             .payload(self.payload)
@@ -617,9 +625,12 @@ impl GoogleCloudStorageClient {
 #[async_trait]
 impl GetClient for GoogleCloudStorageClient {
     const STORE: &'static str = STORE;
+    // GCS omits Content-Length on chunked gzip responses (large bodies, or decompressive
+    // transcoding); the size is recovered from x-goog-stored-content-length instead.
     const HEADER_CONFIG: HeaderConfig = HeaderConfig {
         etag_required: true,
         last_modified_required: true,
+        stored_size_header: Some(STORED_CONTENT_LENGTH_HEADER),
         version_header: Some(VERSION_HEADER),
         user_defined_metadata_prefix: Some(USER_DEFINED_METADATA_HEADER_PREFIX),
     };
