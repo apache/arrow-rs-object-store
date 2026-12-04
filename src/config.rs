@@ -19,9 +19,11 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use http::header::HeaderValue;
-use humantime::{format_duration, parse_duration};
 
 use crate::{Error, Result};
+
+mod humantime;
+use humantime::{format_duration, parse_duration};
 
 /// Provides deferred parsing of a value
 ///
@@ -309,6 +311,9 @@ mod tests {
             "18446744073709552us",
             "18446744073709551616ns",
             "1ns 18446744073709551615ns",
+            // overflow (the `humantime` crate panicked on these)
+            "18446744073709551615s 1000ms",
+            "18446744073709551615s 500ms 500ms",
             // fractions that are not a whole number of seconds
             "0.1M",
             "0.0001h",
