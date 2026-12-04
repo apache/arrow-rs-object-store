@@ -122,8 +122,10 @@ impl ObjectStoreScheme {
                 {
                     (Self::MicrosoftAzure, strip_bucket().unwrap_or_default())
                 } else if host.ends_with("amazonaws.com") {
-                    // Virtual-hosted URLs have a bucket name before the S3 service label.
-                    match host.starts_with("s3") && !host.contains(".s3") {
+                    // Path-style URLs have `s3` as the first host label, matching
+                    // `AmazonS3Builder::parse_url`. Virtual-hosted URLs have the bucket
+                    // name there instead, which may itself start with `s3`.
+                    match host.starts_with("s3.") {
                         true => (Self::AmazonS3, strip_bucket().unwrap_or_default()),
                         false => (Self::AmazonS3, url.path()),
                     }
