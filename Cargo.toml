@@ -71,7 +71,7 @@ tracing = { version = "0.1", optional = true }
 nix = { version = "0.32.0", default-features = false, optional = true }
 
 [target.'cfg(target_family="windows")'.dependencies]
-windows-sys = { version = "0.61.2", default-features = false, features = ["Win32_Foundation"], optional = true }
+windows-sys = { version = "0.101.0", default-features = false, features = ["Win32_Foundation"], optional = true }
 
 [target.'cfg(target_family="unix")'.dev-dependencies]
 nix = { version = "0.32.0", features = ["fs"] }
