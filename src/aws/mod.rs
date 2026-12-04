@@ -46,7 +46,7 @@ use crate::client::list::{ListClient, ListClientExt};
 use crate::multipart::{MultipartStore, PartId};
 use crate::retry::{MultipartRetry, RetryPolicy};
 use crate::signer::{SignedUrlOptions, Signer};
-use crate::util::{STRICT_ENCODE_SET, validate_signed_url_extras};
+use crate::util::{STRICT_ENCODE_SET, STRICT_PATH_ENCODE_SET, validate_signed_url_extras};
 use crate::{
     CopyMode, CopyOptions, Error, GetOptions, GetResult, ListResult, MultipartId, MultipartUpload,
     ObjectMeta, ObjectStore, Path, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
@@ -71,9 +71,6 @@ pub use precondition::{S3ConditionalPut, S3CopyIfNotExists};
 
 #[cfg(all(feature = "reqwest", not(target_arch = "wasm32")))]
 pub use resolve::resolve_bucket_region;
-
-/// This struct is used to maintain the URI path encoding
-const STRICT_PATH_ENCODE_SET: percent_encoding::AsciiSet = STRICT_ENCODE_SET.remove(b'/');
 
 const STORE: &str = "S3";
 

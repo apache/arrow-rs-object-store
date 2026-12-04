@@ -301,6 +301,11 @@ pub(crate) const STRICT_ENCODE_SET: percent_encoding::AsciiSet = percent_encodin
     .remove(b'_')
     .remove(b'~');
 
+/// [`STRICT_ENCODE_SET`] preserving `/` path segment delimiters.
+#[cfg(any(feature = "aws-base", feature = "gcp-base"))]
+pub(crate) const STRICT_PATH_ENCODE_SET: percent_encoding::AsciiSet =
+    STRICT_ENCODE_SET.remove(b'/');
+
 /// Append `pairs` to the query string of `url`, percent-encoding keys and values with
 /// [`STRICT_ENCODE_SET`].
 ///
