@@ -53,6 +53,11 @@ pub enum Attribute {
     /// `StorageClass` is used as the name for this attribute because 2 of the 3 storage providers
     /// use that name
     StorageClass,
+    /// Specifies the [S3 canned ACL] to apply when uploading an object, e.g. `public-read`.
+    /// This attribute is not returned when reading from S3.
+    ///
+    /// [S3 canned ACL]: https://docs.aws.amazon.com/AmazonS3/latest/userguide/acl-overview.html#canned-acl
+    Acl,
     /// Specifies a user-defined metadata field for the object
     ///
     /// The String is a user-defined key
