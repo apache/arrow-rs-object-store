@@ -17,6 +17,10 @@
 
 //! Parsing and formatting of human friendly durations such as `1h 30m`
 //!
+//! As part of porting to jiff from chrono, we should also remove this module
+//! and use jiff's parsing and formatting instead.
+//! <https://github.com/apache/arrow-rs-object-store/issues/909>
+//!
 //! The code in this module is copied from the [`humantime`] crate, version
 //! 2.4.0, which is licensed under either the MIT or the Apache-2.0 license:
 //!
