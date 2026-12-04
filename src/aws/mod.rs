@@ -263,6 +263,12 @@ impl ObjectStore for AmazonS3 {
                     // Real S3 can report 409 Conflict when a concurrent delete
                     // of the key completes before this write does. Nothing was
                     // written in that case, so the request is safe to retry.
+                    //
+                    // From the `If-None-Match` documentation of PutObject:
+                    // "If a conflicting operation occurs during the upload S3
+                    // returns a 409 ConditionalRequestConflict response. On a
+                    // 409 failure you should retry the upload."
+                    // https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html
                     .retry_on_conflict(true)
                     .do_put()
                     .await
