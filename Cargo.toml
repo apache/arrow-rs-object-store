@@ -24,7 +24,7 @@ readme = "README.md"
 description = "A generic object store interface for uniformly interacting with AWS S3, Google Cloud Storage, Azure Blob Storage and local files."
 keywords = ["object", "storage", "cloud"]
 repository = "https://github.com/apache/arrow-rs-object-store"
-rust-version = "1.85"
+rust-version = "1.95"
 include = ["src/**/*.rs", "README.md", "LICENSE.txt", "NOTICE.txt", "Cargo.toml"]
 
 [package.metadata.docs.rs]
@@ -71,7 +71,7 @@ tracing = { version = "0.1", optional = true }
 nix = { version = "0.32.0", default-features = false, optional = true }
 
 [target.'cfg(target_family="windows")'.dependencies]
-windows-sys = { version = "0.61.2", default-features = false, features = ["Win32_Foundation"], optional = true }
+windows-sys = { version = "0.101.0", default-features = false, features = ["Win32_Foundation"], optional = true }
 
 [target.'cfg(target_family="unix")'.dev-dependencies]
 nix = { version = "0.32.0", features = ["fs"] }
