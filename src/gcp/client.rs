@@ -30,7 +30,7 @@ use crate::gcp::{GcpCredential, GcpCredentialProvider, GcpSigningCredentialProvi
 use crate::list::{PaginatedListOptions, PaginatedListResult};
 use crate::multipart::PartId;
 use crate::path::Path;
-use crate::util::hex_encode;
+use crate::util::{STRICT_ENCODE_SET, STRICT_PATH_ENCODE_SET, hex_encode};
 use crate::{
     Attribute, Attributes, ClientOptions, CopyMode, GetOptions, ListResult, MultipartId, PutMode,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, Result, RetryConfig,
@@ -155,7 +155,14 @@ pub(crate) struct GoogleCloudStorageConfig {
 
 impl GoogleCloudStorageConfig {
     pub(crate) fn path_url(&self, path: &Path) -> String {
-        format!("{}/{}/{}", self.base_url, self.bucket_name, path)
+        let bucket = utf8_percent_encode(&self.bucket_name, &STRICT_ENCODE_SET);
+        let path = utf8_percent_encode(path.as_ref(), &STRICT_PATH_ENCODE_SET);
+        format!(
+            "{}/{}/{}",
+            self.base_url.trim_end_matches('/'),
+            bucket,
+            path
+        )
     }
 
     pub(crate) async fn get_credential(&self) -> Result<Option<Arc<GcpCredential>>> {
