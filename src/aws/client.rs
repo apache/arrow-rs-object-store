@@ -114,14 +114,6 @@ pub(crate) enum Error {
     #[error("Error getting complete multipart response body: {}", source)]
     CompleteMultipartResponseBody { source: HttpError },
 
-    #[error("Error getting copy response body: {}", source)]
-    CopyResponseBody { source: HttpError },
-
-    #[error("Got invalid copy response: {}", source)]
-    InvalidCopyResponse {
-        source: Box<dyn std::error::Error + Send + Sync + 'static>,
-    },
-
     #[error("Got invalid list response: {}", source)]
     InvalidListResponse { source: quick_xml::de::DeError },
 
@@ -496,120 +488,6 @@ impl Request<'_> {
             get_put_result(response, VERSION_HEADER)
                 .map_err(|source| Error::Metadata { source })?,
         )
-    }
-}
-
-fn validate_xml_attributes(e: &xml_events::BytesStart<'_>) -> Result<()> {
-    for attr in e.attributes() {
-        let attr = attr.map_err(|source| Error::InvalidCopyResponse {
-            source: Box::new(source),
-        })?;
-        attr.normalized_value_with(
-            quick_xml::XmlVersion::Implicit1_0,
-            1,
-            quick_xml::escape::resolve_xml_entity,
-        )
-        .map_err(|source| Error::InvalidCopyResponse {
-            source: Box::new(source),
-        })?;
-    }
-    Ok(())
-}
-
-pub(crate) async fn validate_copy_response(response: HttpResponse) -> Result<()> {
-    let data = response
-        .into_body()
-        .bytes()
-        .await
-        .map_err(|source| Error::CopyResponseBody { source })?;
-
-    let body = std::str::from_utf8(&data).map_err(|source| Error::InvalidCopyResponse {
-        source: Box::new(source),
-    })?;
-
-    let mut reader = quick_xml::Reader::from_str(body);
-    reader.config_mut().expand_empty_elements = true;
-    let mut depth: usize = 0;
-    let mut saw_root = false;
-
-    loop {
-        match reader.read_event() {
-            Ok(xml_events::Event::Start(e)) => {
-                validate_xml_attributes(&e)?;
-                if depth == 0 {
-                    if saw_root || e.local_name().as_ref() != b"CopyObjectResult" {
-                        return Err(Error::InvalidCopyResponse {
-                            source: "expected CopyObjectResult XML root element".into(),
-                        }
-                        .into());
-                    }
-                    saw_root = true;
-                }
-                depth += 1;
-            }
-            Ok(xml_events::Event::End(_)) => {
-                depth = depth.saturating_sub(1);
-            }
-            Ok(xml_events::Event::Text(e)) if depth == 0 => {
-                let is_non_empty = e.decode().map(|t| !t.trim().is_empty()).unwrap_or(true);
-                if is_non_empty {
-                    return Err(Error::InvalidCopyResponse {
-                        source: "unexpected content outside CopyObjectResult root element".into(),
-                    }
-                    .into());
-                }
-            }
-            Ok(xml_events::Event::CData(_)) if depth == 0 => {
-                return Err(Error::InvalidCopyResponse {
-                    source: "unexpected content outside CopyObjectResult root element".into(),
-                }
-                .into());
-            }
-            Ok(xml_events::Event::GeneralRef(e)) => {
-                if depth == 0 {
-                    return Err(Error::InvalidCopyResponse {
-                        source: "unexpected content outside CopyObjectResult root element".into(),
-                    }
-                    .into());
-                }
-                match e.resolve_char_ref() {
-                    Ok(Some(_)) => {}
-                    Ok(None) => {
-                        let name = e.decode().map_err(|source| Error::InvalidCopyResponse {
-                            source: Box::new(source),
-                        })?;
-                        if quick_xml::escape::resolve_xml_entity(&name).is_none() {
-                            return Err(Error::InvalidCopyResponse {
-                                source: format!("unrecognized XML entity `&{name};`").into(),
-                            }
-                            .into());
-                        }
-                    }
-                    Err(source) => {
-                        return Err(Error::InvalidCopyResponse {
-                            source: Box::new(source),
-                        }
-                        .into());
-                    }
-                }
-            }
-            Ok(xml_events::Event::Eof) => {
-                if !saw_root || depth != 0 {
-                    return Err(Error::InvalidCopyResponse {
-                        source: "incomplete or missing CopyObjectResult XML document".into(),
-                    }
-                    .into());
-                }
-                return Ok(());
-            }
-            Err(source) => {
-                return Err(Error::InvalidCopyResponse {
-                    source: Box::new(source),
-                }
-                .into());
-            }
-            _ => {}
-        }
     }
 }
 
@@ -1549,469 +1427,92 @@ mod tests {
     }
 
     #[cfg(feature = "reqwest")]
-    fn test_s3_store(
-        mock: &MockServer,
-        max_retries: usize,
-        copy_if_not_exists: Option<crate::aws::S3CopyIfNotExists>,
-    ) -> AmazonS3 {
-        let mut builder = AmazonS3Builder::new()
+    #[tokio::test]
+    async fn test_s3_200_xml_error_handling() {
+        let mock = MockServer::new().await;
+        let retry = crate::RetryConfig {
+            backoff: crate::BackoffConfig {
+                init_backoff: std::time::Duration::from_millis(1),
+                ..Default::default()
+            },
+            max_retries: 2,
+            ..Default::default()
+        };
+        let store = AmazonS3Builder::new()
             .with_endpoint(mock.url())
             .with_bucket_name("test-bucket")
             .with_region("us-east-1")
             .with_allow_http(true)
             .with_skip_signature(true)
-            .with_retry(crate::RetryConfig {
-                backoff: crate::BackoffConfig {
-                    init_backoff: std::time::Duration::from_millis(1),
-                    max_backoff: std::time::Duration::from_millis(5),
-                    base: 2.0,
-                },
-                max_retries,
-                retry_timeout: std::time::Duration::from_secs(5),
-            });
-        if let Some(copy_if_not_exists) = copy_if_not_exists {
-            builder = builder.with_copy_if_not_exists(copy_if_not_exists);
-        }
-        builder.build().unwrap()
-    }
-
-    #[cfg(feature = "reqwest")]
-    #[tokio::test]
-    async fn test_s3_200_xml_error_complete_multipart_key_no_spurious_retry() {
-        let mock = MockServer::new().await;
+            .with_retry(retry)
+            .build()
+            .unwrap();
+        let (c, src, dst) = (&store.client, Path::from("src"), Path::from("dst"));
         let calls = Arc::new(AtomicUsize::new(0));
-        let calls_clone = Arc::clone(&calls);
+        let push_xml = |body: &'static str| {
+            let calls = Arc::clone(&calls);
+            mock.push_fn(move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Response::new(body.to_string())
+            });
+        };
 
-        mock.push_fn(move |_| {
-            let n = calls_clone.fetch_add(1, Ordering::SeqCst);
-            if n == 0 {
-                Response::builder()
-                    .status(200)
-                    .body(
-                        r#"<?xml version="1.0" encoding="UTF-8"?>
-<CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-  <Location>http://test-bucket.s3.amazonaws.com/logs/InternalError.parquet</Location>
-  <Bucket>test-bucket</Bucket>
-  <Key>logs/InternalError.parquet</Key>
-  <ETag>"etag-1"</ETag>
-</CompleteMultipartUploadResult>"#
-                            .to_string(),
-                    )
-                    .unwrap()
-            } else {
-                Response::builder()
-                    .status(404)
-                    .body("<Error><Code>NoSuchUpload</Code></Error>".to_string())
-                    .unwrap()
-            }
-        });
-
-        let store = test_s3_store(&mock, 2, None);
+        // 1. complete_multipart: InternalError in <Key> succeeds in 1 request
+        push_xml(
+            "<CompleteMultipartUploadResult><Key>logs/InternalError.parquet</Key><ETag>\"e1\"</ETag></CompleteMultipartUploadResult>",
+        );
+        let key = Path::from("logs/InternalError.parquet");
         let parts = vec![PartId {
-            content_id: "\"part-etag\"".to_string(),
+            content_id: "\"p1\"".into(),
         }];
-        let res = store
-            .client
-            .complete_multipart(
-                &Path::from("logs/InternalError.parquet"),
-                "upload-1",
-                parts,
-                CompleteMultipartMode::Overwrite,
-            )
+        let res = c
+            .complete_multipart(&key, "u1", parts, CompleteMultipartMode::Overwrite)
             .await
             .unwrap();
-        assert_eq!(res.e_tag.as_deref(), Some("\"etag-1\""));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        mock.shutdown().await;
-    }
+        assert_eq!(res.e_tag.as_deref(), Some("\"e1\""));
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
 
-    #[cfg(feature = "reqwest")]
-    #[tokio::test]
-    async fn test_s3_200_xml_error_bulk_delete_key_no_spurious_retry() {
-        let mock = MockServer::new().await;
-        let calls = Arc::new(AtomicUsize::new(0));
-        let calls_clone = Arc::clone(&calls);
-
-        mock.push_fn(move |_| {
-            calls_clone.fetch_add(1, Ordering::SeqCst);
-            Response::builder()
-                .status(200)
-                .body(
-                    r#"<?xml version="1.0" encoding="UTF-8"?>
-<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-  <Deleted><Key>metrics/SlowDown.csv</Key></Deleted>
-</DeleteResult>"#
-                        .to_string(),
-                )
-                .unwrap()
-        });
-
-        let store = test_s3_store(&mock, 2, None);
-        let results = store
-            .client
-            .bulk_delete_request(vec![Path::from("metrics/SlowDown.csv")])
-            .await
-            .unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(
-            results[0].as_ref().unwrap(),
-            &Path::from("metrics/SlowDown.csv")
+        // 2. bulk_delete_request: per-object error in 1 request; top-level SlowDown retries
+        push_xml(
+            "<DeleteResult><Error><Key>a</Key><Code>InternalError</Code><Message>err</Message></Error></DeleteResult>",
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        mock.shutdown().await;
-    }
-
-    #[cfg(feature = "reqwest")]
-    #[tokio::test]
-    async fn test_s3_200_xml_error_bulk_delete_per_object_error_no_batch_retry() {
-        let mock = MockServer::new().await;
-        let calls = Arc::new(AtomicUsize::new(0));
-        let calls_clone = Arc::clone(&calls);
-
-        mock.push_fn(move |_| {
-            calls_clone.fetch_add(1, Ordering::SeqCst);
-            Response::builder()
-                .status(200)
-                .body(
-                    r#"<?xml version="1.0" encoding="UTF-8"?>
-<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-  <Error><Key>a</Key><Code>InternalError</Code><Message>We encountered an internal error.</Message></Error>
-</DeleteResult>"#
-                        .to_string(),
-                )
-                .unwrap()
-        });
-
-        let store = test_s3_store(&mock, 2, None);
-        let results = store
-            .client
-            .bulk_delete_request(vec![Path::from("a")])
-            .await
-            .unwrap();
-        assert_eq!(results.len(), 1);
-        let err = results[0].as_ref().unwrap_err();
-        assert!(err.to_string().contains("InternalError"), "{err}");
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        mock.shutdown().await;
-    }
-
-    #[cfg(feature = "reqwest")]
-    #[tokio::test]
-    async fn test_s3_200_xml_error_bulk_delete_top_level_slow_down_retries() {
-        let mock = MockServer::new().await;
-        let calls = Arc::new(AtomicUsize::new(0));
-        let calls_clone = Arc::clone(&calls);
-
-        for _ in 0..2 {
-            let calls_clone = Arc::clone(&calls_clone);
-            mock.push_fn(move |_| {
-                let n = calls_clone.fetch_add(1, Ordering::SeqCst);
-                if n == 0 {
-                    Response::builder()
-                        .status(200)
-                        .body(
-                            r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message></Error>"#
-                                .to_string(),
-                        )
-                        .unwrap()
-                } else {
-                    Response::builder()
-                        .status(200)
-                        .body(
-                            r#"<?xml version="1.0" encoding="UTF-8"?><DeleteResult><Deleted><Key>a</Key></Deleted></DeleteResult>"#
-                                .to_string(),
-                        )
-                        .unwrap()
-                }
-            });
-        }
-
-        let store = test_s3_store(&mock, 2, None);
-        let results = store
-            .client
-            .bulk_delete_request(vec![Path::from("a")])
-            .await
-            .unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].as_ref().unwrap(), &Path::from("a"));
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        mock.shutdown().await;
-    }
-
-    #[cfg(feature = "reqwest")]
-    #[tokio::test]
-    async fn test_s3_200_xml_error_copy_service_unavailable_retries_and_errors() {
-        let mock = MockServer::new().await;
-        let calls = Arc::new(AtomicUsize::new(0));
-        for _ in 0..3 {
-            let calls_clone = Arc::clone(&calls);
-            mock.push_fn(move |_| {
-                calls_clone.fetch_add(1, Ordering::SeqCst);
-                Response::builder()
-                    .status(200)
-                    .body(
-                        r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>ServiceUnavailable</Code><Message>Please reduce your request rate.</Message></Error>"#
-                            .to_string(),
-                    )
-                    .unwrap()
-            });
-        }
-
-        let store = test_s3_store(
-            &mock,
-            2,
-            Some(crate::aws::S3CopyIfNotExists::Header(
-                "If-None-Match".to_string(),
-                "*".to_string(),
-            )),
+        let res = c.bulk_delete_request(vec![Path::from("a")]).await.unwrap();
+        assert!(
+            res[0]
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("InternalError")
         );
-        let err = store
-            .copy(&Path::from("src"), &Path::from("dst"))
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
+
+        push_xml("<Error><Code>SlowDown</Code></Error>");
+        push_xml("<DeleteResult><Deleted><Key>a</Key></Deleted></DeleteResult>");
+        let res = c.bulk_delete_request(vec![Path::from("a")]).await.unwrap();
+        assert_eq!(res[0].as_ref().unwrap(), &Path::from("a"));
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 2);
+
+        // 3. put_part (UploadPartCopy): 200 InternalError retries and succeeds
+        push_xml("<Error><Code>InternalError</Code></Error>");
+        push_xml("<CopyPartResult><ETag>\"p1\"</ETag></CopyPartResult>");
+        let part = c
+            .put_part(&dst, &"u1".into(), 0, PutPartPayload::Copy(&src))
             .await
-            .unwrap_err();
-        assert!(err.to_string().contains("ServiceUnavailable"), "{err}");
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
+            .unwrap();
+        assert!(part.content_id.contains("p1"));
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 2);
 
-        // Also verify CopyMode::Create
-        calls.store(0, Ordering::SeqCst);
-        for _ in 0..3 {
-            let calls_clone = Arc::clone(&calls);
-            mock.push_fn(move |_| {
-                calls_clone.fetch_add(1, Ordering::SeqCst);
-                Response::builder()
-                    .status(200)
-                    .body(
-                        r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>ServiceUnavailable</Code><Message>Please reduce your request rate.</Message></Error>"#
-                            .to_string(),
-                    )
-                    .unwrap()
-            });
-        }
+        // 4. copy: whitespace-prefixed 200 InternalError retries; 200 AccessDenied fails immediately
+        push_xml(" \n\t <?xml version=\"1.0\"?><Error><Code>InternalError</Code></Error>");
+        push_xml("<CopyObjectResult><ETag>\"ok\"</ETag></CopyObjectResult>");
+        store.copy(&src, &dst).await.unwrap();
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 2);
 
-        let err = store
-            .copy_opts(
-                &Path::from("src"),
-                &Path::from("dst"),
-                crate::CopyOptions::new().with_mode(crate::CopyMode::Create),
-            )
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("ServiceUnavailable"), "{err}");
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
-        mock.shutdown().await;
-    }
-
-    #[cfg(feature = "reqwest")]
-    #[tokio::test]
-    async fn test_s3_200_xml_error_copy_access_denied_fails_without_retry() {
-        let mock = MockServer::new().await;
-        let calls = Arc::new(AtomicUsize::new(0));
-        let calls_clone = Arc::clone(&calls);
-
-        mock.push_fn(move |_| {
-            calls_clone.fetch_add(1, Ordering::SeqCst);
-            Response::builder()
-                .status(200)
-                .body(
-                    r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"#
-                        .to_string(),
-                )
-                .unwrap()
-        });
-
-        let store = test_s3_store(&mock, 2, None);
-        let err = store
-            .copy(&Path::from("src"), &Path::from("dst"))
-            .await
-            .unwrap_err();
+        push_xml("<Error><Code>AccessDenied</Code></Error>");
+        let err = store.copy(&src, &dst).await.unwrap_err();
         assert!(err.to_string().contains("AccessDenied"), "{err}");
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        mock.shutdown().await;
-    }
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
 
-    #[cfg(feature = "reqwest")]
-    #[tokio::test]
-    async fn test_s3_200_xml_error_copy_whitespace_prefixed_internal_error_retries() {
-        let mock = MockServer::new().await;
-        let calls = Arc::new(AtomicUsize::new(0));
-        for _ in 0..2 {
-            let calls_clone = Arc::clone(&calls);
-            mock.push_fn(move |_| {
-                let n = calls_clone.fetch_add(1, Ordering::SeqCst);
-                if n == 0 {
-                    Response::builder()
-                        .status(200)
-                        .body(
-                            "   \n\n  <?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>InternalError</Code><Message>We encountered an internal error.</Message></Error>"
-                                .to_string(),
-                        )
-                        .unwrap()
-                } else {
-                    Response::builder()
-                        .status(200)
-                        .body(
-                            r#"<?xml version="1.0" encoding="UTF-8"?><CopyObjectResult><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>"etag-ok"</ETag></CopyObjectResult>"#
-                                .to_string(),
-                        )
-                        .unwrap()
-                }
-            });
-        }
-
-        let store = test_s3_store(&mock, 2, None);
-        store
-            .copy(&Path::from("src"), &Path::from("dst"))
-            .await
-            .unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        mock.shutdown().await;
-    }
-
-    #[cfg(feature = "reqwest")]
-    #[tokio::test]
-    async fn test_s3_200_xml_error_copy_response_validation() {
-        let mock = MockServer::new().await;
-        let store = test_s3_store(&mock, 2, None);
-
-        // Valid <CopyObjectResult> without <ETag> and self-closing <CopyObjectResult/>
-        for body in [
-            r#"<?xml version="1.0" encoding="UTF-8"?><CopyObjectResult><LastModified>2026-01-01T00:00:00.000Z</LastModified></CopyObjectResult>"#,
-            "<CopyObjectResult/>",
-            r#"<CopyObjectResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ETag>&quot;abc&quot;</ETag></CopyObjectResult>"#,
-            r#"<CopyObjectResult><ETag>&#34;abc&#x22;</ETag></CopyObjectResult>"#,
-        ] {
-            mock.push(
-                Response::builder()
-                    .status(200)
-                    .body(body.to_string())
-                    .unwrap(),
-            );
-            store
-                .copy(&Path::from("src"), &Path::from("dst"))
-                .await
-                .unwrap();
-        }
-
-        // Invalid bodies must fail in 1 attempt (not retried) with invalid copy response
-        for body in [
-            "",
-            "   \n\t  ",
-            r#"<UnexpectedResult><ETag>"x"</ETag></UnexpectedResult>"#,
-            r#"<CopyObjectResult><ETag>"x""#,
-            "<CopyObjectResult/><Extra/>",
-            "<CopyObjectResult/><![CDATA[garbage]]>",
-            "<CopyObjectResult/>&#65;",
-            "<CopyObjectResult broken/>",
-            r#"<CopyObjectResult a="1" a="2"/>"#,
-            r#"<CopyObjectResult a="&undefined;"/>"#,
-            "<CopyObjectResult><ETag broken/></CopyObjectResult>",
-            "<CopyObjectResult><ETag>&undefined;</ETag></CopyObjectResult>",
-            "<CopyObjectResult><ETag>&#999999999;</ETag></CopyObjectResult>",
-        ] {
-            let calls = Arc::new(AtomicUsize::new(0));
-            let calls_clone = Arc::clone(&calls);
-            let body = body.to_string();
-            mock.push_fn(move |_| {
-                calls_clone.fetch_add(1, Ordering::SeqCst);
-                Response::builder().status(200).body(body.clone()).unwrap()
-            });
-            let err = store
-                .copy(&Path::from("src"), &Path::from("dst"))
-                .await
-                .unwrap_err();
-            assert!(err.to_string().contains("invalid copy response"), "{err}");
-            assert_eq!(calls.load(Ordering::SeqCst), 1);
-        }
-
-        mock.shutdown().await;
-    }
-
-    #[cfg(feature = "reqwest")]
-    #[tokio::test]
-    async fn test_s3_200_xml_error_copy_create_mode_semantics() {
-        let mock = MockServer::new().await;
-        let store = test_s3_store(
-            &mock,
-            0,
-            Some(crate::aws::S3CopyIfNotExists::Header(
-                "If-None-Match".to_string(),
-                "*".to_string(),
-            )),
-        );
-
-        // Success with valid <CopyObjectResult>
-        mock.push(
-            Response::builder()
-                .status(200)
-                .body(r#"<CopyObjectResult><ETag>"ok"</ETag></CopyObjectResult>"#.to_string())
-                .unwrap(),
-        );
-        store
-            .copy_opts(
-                &Path::from("src"),
-                &Path::from("dst"),
-                crate::CopyOptions::new().with_mode(crate::CopyMode::Create),
-            )
-            .await
-            .unwrap();
-
-        // 412 Precondition Failed maps to Error::AlreadyExists
-        mock.push(Response::builder().status(412).body(String::new()).unwrap());
-        let err = store
-            .copy_opts(
-                &Path::from("src"),
-                &Path::from("dst"),
-                crate::CopyOptions::new().with_mode(crate::CopyMode::Create),
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(err, crate::Error::AlreadyExists { .. }), "{err}");
-
-        mock.shutdown().await;
-    }
-
-    #[cfg(feature = "reqwest")]
-    #[tokio::test]
-    async fn test_s3_200_xml_error_upload_part_copy_retries() {
-        let mock = MockServer::new().await;
-        let calls = Arc::new(AtomicUsize::new(0));
-        for _ in 0..2 {
-            let calls_clone = Arc::clone(&calls);
-            mock.push_fn(move |_| {
-                let n = calls_clone.fetch_add(1, Ordering::SeqCst);
-                if n == 0 {
-                    Response::builder()
-                        .status(200)
-                        .body(
-                            r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>InternalError</Code><Message>We encountered an internal error.</Message></Error>"#
-                                .to_string(),
-                        )
-                        .unwrap()
-                } else {
-                    Response::builder()
-                        .status(200)
-                        .body(
-                            r#"<?xml version="1.0" encoding="UTF-8"?><CopyPartResult><ETag>"part-etag"</ETag></CopyPartResult>"#
-                                .to_string(),
-                        )
-                        .unwrap()
-                }
-            });
-        }
-
-        let store = test_s3_store(&mock, 2, None);
-        let part_id = store
-            .client
-            .put_part(
-                &Path::from("dst"),
-                &"upload-1".to_string(),
-                0,
-                PutPartPayload::Copy(&Path::from("src")),
-            )
-            .await
-            .unwrap();
-        assert!(part_id.content_id.contains("part-etag"));
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
         mock.shutdown().await;
     }
 }

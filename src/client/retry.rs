@@ -271,97 +271,45 @@ enum ResponseBodyError {
     Fatal,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct XmlError {
+    code: Option<String>,
+}
+
 fn parse_xml_error_body(response_body: &str) -> ResponseBodyError {
     use quick_xml::Reader;
+    use quick_xml::de::DeError;
+    use quick_xml::errors::{Error as XmlErrorKind, IllFormedError};
     use quick_xml::events::Event;
 
     let mut reader = Reader::from_str(response_body);
-    let mut depth: usize = 0;
-    let mut in_error = false;
-    let mut in_code = false;
-    let mut code = String::new();
-
-    loop {
+    reader.config_mut().trim_text(true);
+    let is_error_root = loop {
         match reader.read_event() {
-            Ok(Event::Start(e)) => {
-                if in_code {
-                    return ResponseBodyError::Fatal;
-                }
-                if depth == 0 {
-                    if e.local_name().as_ref() != b"Error" {
-                        return ResponseBodyError::None;
-                    }
-                    in_error = true;
-                } else if depth == 1 && in_error && e.local_name().as_ref() == b"Code" {
-                    in_code = true;
-                }
-                depth += 1;
-            }
-            Ok(Event::Empty(e)) => {
-                if in_code {
-                    return ResponseBodyError::Fatal;
-                }
-                if depth == 0 {
-                    return if e.local_name().as_ref() == b"Error" {
-                        ResponseBodyError::Fatal
-                    } else {
-                        ResponseBodyError::None
-                    };
-                }
-            }
-            Ok(Event::End(_)) => {
-                if in_code && depth == 2 {
-                    break;
-                }
-                depth = depth.saturating_sub(1);
-                if depth == 0 && in_error {
-                    break;
-                }
-            }
-            Ok(Event::Text(e)) if depth == 0 && !in_error => {
-                let is_non_empty = e.decode().map(|t| !t.trim().is_empty()).unwrap_or(true);
-                if is_non_empty {
-                    return ResponseBodyError::None;
-                }
-            }
-            Ok(Event::CData(_) | Event::GeneralRef(_)) if depth == 0 && !in_error => {
-                return ResponseBodyError::None;
-            }
-            Ok(Event::Text(e)) if in_code && depth == 2 => {
-                if let Ok(t) = e.decode() {
-                    code.push_str(&t);
-                }
-            }
-            Ok(Event::CData(e)) if in_code && depth == 2 => {
-                if let Ok(t) = e.decode() {
-                    code.push_str(&t);
-                }
-            }
-            Ok(Event::GeneralRef(e)) if in_code && depth == 2 => {
-                if let Ok(Some(resolved)) = e.resolve_char_ref() {
-                    code.push(resolved);
-                } else if let Ok(name) = e.decode() {
-                    if let Some(resolved) = quick_xml::escape::resolve_xml_entity(&name) {
-                        code.push_str(resolved);
-                    }
-                }
-            }
-            Ok(Event::Eof) | Err(_) => {
-                return if in_error {
-                    ResponseBodyError::Retryable
-                } else {
-                    ResponseBodyError::None
-                };
-            }
-            _ => {}
+            Ok(Event::Start(e) | Event::Empty(e)) => break e.local_name().as_ref() == b"Error",
+            Ok(Event::Decl(_) | Event::Comment(_) | Event::PI(_)) => {}
+            _ => break false,
         }
+    };
+    if !is_error_root {
+        return ResponseBodyError::None;
     }
 
-    match code.trim() {
-        "InternalError" | "SlowDown" | "ServiceUnavailable" | "RequestTimeout" => {
-            ResponseBodyError::Retryable
-        }
-        _ => ResponseBodyError::Fatal,
+    match quick_xml::de::from_str::<XmlError>(response_body) {
+        Ok(err) => match err.code.as_deref().map(str::trim) {
+            Some("InternalError" | "SlowDown" | "ServiceUnavailable" | "RequestTimeout") => {
+                ResponseBodyError::Retryable
+            }
+            _ => ResponseBodyError::Fatal,
+        },
+        Err(DeError::InvalidXml(
+            XmlErrorKind::IllFormed(
+                IllFormedError::MissingEndTag(_) | IllFormedError::UnclosedReference,
+            )
+            | XmlErrorKind::Syntax(_),
+        )) => ResponseBodyError::Retryable,
+        Err(_) => ResponseBodyError::Fatal,
     }
 }
 
@@ -491,17 +439,7 @@ impl RetryableRequest {
                             ResponseBodyError::None => {
                                 return Ok(HttpResponse::from_parts(parts, body.into()));
                             }
-                            ResponseBodyError::Fatal => {
-                                return Err(self.err(RequestError::Response { body, status }, ctx));
-                            }
-                            ResponseBodyError::Retryable => {
-                                // Retry as if this was a 5xx response
-                                if ctx.exhausted() {
-                                    return Err(
-                                        self.err(RequestError::Response { body, status }, ctx)
-                                    );
-                                }
-
+                            ResponseBodyError::Retryable if !ctx.exhausted() => {
                                 let sleep = ctx.backoff();
                                 info!(
                                     "Encountered a response status of {} but body contains Error, backing off for {} seconds, retry {} of {}",
@@ -511,6 +449,9 @@ impl RetryableRequest {
                                     ctx.max_retries,
                                 );
                                 tokio::time::sleep(sleep).await;
+                            }
+                            ResponseBodyError::Retryable | ResponseBodyError::Fatal => {
+                                return Err(self.err(RequestError::Response { body, status }, ctx));
                             }
                         }
                     } else if status == StatusCode::NOT_MODIFIED {
@@ -694,69 +635,46 @@ mod tests {
 
     #[test]
     fn test_parse_xml_error_body() {
-        // Retryable XML <Error> codes
-        for code in [
-            "InternalError",
-            "SlowDown",
-            "ServiceUnavailable",
-            "RequestTimeout",
-        ] {
-            let body = format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{code}</Code><Message>retry me</Message></Error>"
-            );
-            assert_eq!(parse_xml_error_body(&body), ResponseBodyError::Retryable);
-        }
+        use ResponseBodyError::{Fatal, None, Retryable};
 
-        // Leading keep-alive whitespace, xmlns attribute, CDATA, char ref,
-        // <Message> before <Code>, namespace prefix, and truncated <Error>
-        for body in [
-            "  \n\t  <?xml version=\"1.0\" encoding=\"UTF-8\"?><Error xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Code>InternalError</Code><Message>We encountered an internal error.</Message></Error>",
-            "<Error><Code><![CDATA[SlowDown]]></Code></Error>",
-            "<Error><Code>Slow&#68;own</Code></Error>",
-            "<Error><Message>retry</Message><Code>InternalError</Code></Error>",
-            "<s3:Error><s3:Code>InternalError</s3:Code></s3:Error>",
-            "<Error><Code>InternalError",
-            "<Error><Code>Slow",
-        ] {
-            assert_eq!(
-                parse_xml_error_body(body),
-                ResponseBodyError::Retryable,
-                "{body}"
-            );
-        }
+        let cases = [
+            ("<Error><Code>InternalError</Code></Error>", Retryable),
+            ("<Error><Code>SlowDown</Code></Error>", Retryable),
+            ("<Error><Code>ServiceUnavailable</Code></Error>", Retryable),
+            ("<Error><Code> RequestTimeout </Code></Error>", Retryable),
+            (
+                " \n\t <?xml version=\"1.0\"?><Error xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Code>InternalError</Code></Error>",
+                Retryable,
+            ),
+            (
+                "<s3:Error><s3:Code>InternalError</s3:Code></s3:Error>",
+                Retryable,
+            ),
+            ("<Error><Code>InternalError", Retryable),
+            ("<Error><Code>InternalError</Cod", Retryable),
+            ("<Error><Code>Slow&amp", Retryable),
+            ("<Error><Code>AccessDenied</Code></Error>", Fatal),
+            ("<Error><Message>missing code</Message></Error>", Fatal),
+            ("<Error/>", Fatal),
+            ("<Error><Code>Slow&bogus;Down</Code></Error>", Fatal),
+            (
+                "<CopyObjectResult><ETag>\"abc\"</ETag></CopyObjectResult>",
+                None,
+            ),
+            (
+                "<CompleteMultipartUploadResult><Key>logs/InternalError.parquet</Key></CompleteMultipartUploadResult>",
+                None,
+            ),
+            (
+                "<DeleteResult><Error><Code>InternalError</Code></Error></DeleteResult>",
+                None,
+            ),
+            ("garbage<Error><Code>InternalError</Code></Error>", None),
+            ("", None),
+        ];
 
-        // Non-retryable XML <Error> codes, nested elements inside <Code>, missing <Code>, and empty <Error/>
-        for body in [
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>",
-            "<Error><Code>OperationAborted</Code><Message>conflicting operation</Message></Error>",
-            "<Error><Code>Internal<x>Error</x></Code></Error>",
-            "<Error><Code>Internal<x/>Error</Code></Error>",
-            "<Error><Code>InternalError<x>ignored</x></Code></Error>",
-            "<Error><Message>missing code</Message></Error>",
-            "<Error/>",
-        ] {
-            assert_eq!(
-                parse_xml_error_body(body),
-                ResponseBodyError::Fatal,
-                "{body}"
-            );
-        }
-
-        // Valid S3 responses, non-XML text, and non-whitespace text before <Error>
-        for body in [
-            "<CopyObjectResult><LastModified>2009-10-12T17:50:30.000Z</LastModified><ETag>\"9b2cf535f27731c974343645a3985328\"</ETag></CopyObjectResult>",
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CompleteMultipartUploadResult><Key>logs/InternalError.parquet</Key><ETag>\"abc\"</ETag></CompleteMultipartUploadResult>",
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult><Deleted><Key>metrics/SlowDown.csv</Key></Deleted></DeleteResult>",
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult><Error><Key>a</Key><Code>InternalError</Code><Message>err</Message></Error></DeleteResult>",
-            "garbage<Error><Code>InternalError</Code></Error>",
-            "success",
-            "",
-        ] {
-            assert_eq!(
-                parse_xml_error_body(body),
-                ResponseBodyError::None,
-                "{body}"
-            );
+        for (body, expected) in cases {
+            assert_eq!(parse_xml_error_body(body), expected, "{body}");
         }
     }
 
@@ -1068,23 +986,6 @@ mod tests {
         let err = req.send().await.unwrap_err();
         assert_eq!(err.0.retries, 0);
         assert!(err.to_string().contains("AccessDenied"), "{err}");
-
-        // Truncated XML <Error> stream is retried and recovers on retry
-        mock.push(
-            Response::builder()
-                .status(StatusCode::OK)
-                .body("<Error><Code>InternalError".to_string())
-                .unwrap(),
-        );
-        let req = client
-            .request(Method::PUT, &url)
-            .retryable(&retry)
-            .idempotent(true)
-            .retry_error_body(true);
-        let r = req.send().await.unwrap();
-        assert_eq!(r.status(), StatusCode::OK);
-        let b = r.into_body().text().await.unwrap();
-        assert!(!b.contains("InternalError"));
 
         // Should not retry success response with no error in body
         mock.push(

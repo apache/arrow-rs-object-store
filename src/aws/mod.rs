@@ -410,13 +410,12 @@ impl ObjectStore for AmazonS3 {
 
         match mode {
             CopyMode::Overwrite => {
-                let response = self
-                    .client
+                self.client
                     .copy_request(from, to)
                     .idempotent(true)
                     .send()
                     .await?;
-                client::validate_copy_response(response).await
+                Ok(())
             }
             CopyMode::Create => {
                 let (k, v, status) = match &self.client.config.copy_if_not_exists {
@@ -483,7 +482,7 @@ impl ObjectStore for AmazonS3 {
                         })
                     }
                     Err(e) => Err(e.into()),
-                    Ok(response) => client::validate_copy_response(response).await,
+                    Ok(_) => Ok(()),
                 }
             }
         }
