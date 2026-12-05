@@ -409,10 +409,10 @@ impl PutRequest<'_> {
             };
         }
 
-        if !has_content_type {
-            if let Some(value) = self.config.client_options.get_content_type(self.path) {
-                builder = builder.header(&MS_CONTENT_TYPE, value);
-            }
+        if !has_content_type
+            && let Some(value) = self.config.client_options.get_content_type(self.path)
+        {
+            builder = builder.header(&MS_CONTENT_TYPE, value);
         }
         Self { builder, ..self }
     }
@@ -1310,12 +1310,11 @@ impl ListClient for Arc<AzureClient> {
         // Since Azure returns items in lexicographic order and startFrom is inclusive, the first item
         // (if any) will be exactly == offset (if it exists), or > offset (if it doesn't exist).
         // So we can efficiently remove just the first item if it equals the offset.
-        if let Some(offset) = &opts.offset {
-            if let Some(first) = response.blobs.blobs.first() {
-                if first.name == *offset {
-                    response.blobs.blobs.remove(0);
-                }
-            }
+        if let Some(offset) = &opts.offset
+            && let Some(first) = response.blobs.blobs.first()
+            && first.name == *offset
+        {
+            response.blobs.blobs.remove(0);
         }
 
         let mut result = to_list_result(response, prefix)?;
