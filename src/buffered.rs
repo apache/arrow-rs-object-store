@@ -221,7 +221,7 @@ impl AsyncBufRead for BufReader {
 ///
 /// # Errors
 ///
-/// Once any operation errors, all subsequent operations also will also error.
+/// Once any operation errors, all subsequent operations will also error.
 ///
 /// After error, [`BufWriter::abort`] may still be called (e.g. to clean up
 /// parts of a multipart upload that were already uploaded).
@@ -441,15 +441,16 @@ impl BufWriter {
     /// # Errors
     ///
     /// Returns an error if the underlying store fails to abort the upload, or
-    /// if this writer has already been shut down or aborted.
+    /// if this writer has already been aborted or a shutdown has been started.
+    /// A shutdown that is in progress can not be aborted.
     pub async fn abort(&mut self) -> crate::Result<()> {
+        // Wait for any upload that is being created, so that it can be aborted.
+        // If creating it failed there is nothing to clean up.
+        let _ = std::future::poll_fn(|cx| self.poll_prepare(cx)).await;
         match std::mem::replace(&mut self.state, BufWriterState::Closed) {
-            BufWriterState::Buffer(_, _) | BufWriterState::Errored(None) => Ok(()),
-            // Wait for the upload to be created so that it can be aborted
-            BufWriterState::Prepare(f) => match f.await {
-                Ok(upload) => upload.abort().await,
-                Err(_) => Ok(()),
-            },
+            BufWriterState::Buffer(_, _)
+            | BufWriterState::Prepare(_)
+            | BufWriterState::Errored(None) => Ok(()),
             BufWriterState::Write(upload) | BufWriterState::Errored(Some(upload)) => {
                 upload.abort().await
             }
@@ -952,6 +953,40 @@ mod tests {
         writer.abort().await.unwrap();
         assert_eq!(store.aborted(), 1);
         assert!(store.is_empty().await);
+
+        // The same applies when writing using `put`
+        let mut writer = BufWriter::with_capacity(Arc::clone(&store) as _, "f".into(), 1)
+            .with_max_concurrency(1);
+        let bytes = Bytes::from_static(b"data");
+        writer.put(bytes.clone()).await.unwrap();
+        assert_err(writer.put(bytes.clone()).await, "part upload failed");
+        assert_err(writer.put(bytes).await, ERRORED);
+        writer.abort().await.unwrap();
+        assert_eq!(store.aborted(), 2);
+    }
+
+    /// A part upload failure that is first observed by shutdown
+    #[tokio::test]
+    async fn test_buf_writer_shutdown_error() {
+        let store = Arc::new(FailingStore {
+            fail_put_part: true,
+            ..Default::default()
+        });
+
+        let mut writer = BufWriter::with_capacity(Arc::clone(&store) as _, "f".into(), 1);
+        writer.write_all(b"data").await.unwrap();
+        // The failed shutdown aborts the multipart upload itself
+        assert_err(writer.shutdown().await, "part upload failed");
+        assert_eq!(store.aborted(), 1);
+
+        // Previously a second shutdown panicked
+        assert_err(writer.shutdown().await, ERRORED);
+        assert_err(writer.write_all(b"data").await, ERRORED);
+
+        // There is nothing left to clean up
+        writer.abort().await.unwrap();
+        assert_eq!(store.aborted(), 1);
+        assert!(store.is_empty().await);
     }
 
     #[tokio::test]
@@ -999,7 +1034,7 @@ mod tests {
     }
 
     /// Aborting while the multipart upload is still being created must abort
-    /// the upload rather
+    /// the upload rather than leave the writer usable
     #[tokio::test]
     async fn test_buf_writer_abort_during_prepare() {
         let store = Arc::new(FailingStore {
