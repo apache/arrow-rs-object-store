@@ -58,7 +58,7 @@ static VERSION_MATCH: HeaderName = HeaderName::from_static("x-goog-if-generation
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
-    #[error("Error performing list request: {}", source)]
+    #[error("Error performing list request {}: {}", path, source)]
     ListRequest {
         source: crate::client::retry::RetryError,
         path: String,

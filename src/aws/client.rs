@@ -94,7 +94,7 @@ pub(crate) enum Error {
         source: Box<dyn std::error::Error + Send + Sync + 'static>,
     },
 
-    #[error("Error performing list request: {}", source)]
+    #[error("Error performing list request: {}: {}", path, source)]
     ListRequest {
         source: crate::client::retry::RetryError,
         path: String,
