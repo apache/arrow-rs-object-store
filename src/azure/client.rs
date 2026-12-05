@@ -409,10 +409,10 @@ impl PutRequest<'_> {
             };
         }
 
-        if !has_content_type {
-            if let Some(value) = self.config.client_options.get_content_type(self.path) {
-                builder = builder.header(&MS_CONTENT_TYPE, value);
-            }
+        if !has_content_type
+            && let Some(value) = self.config.client_options.get_content_type(self.path)
+        {
+            builder = builder.header(&MS_CONTENT_TYPE, value);
         }
         Self { builder, ..self }
     }
@@ -764,23 +764,36 @@ impl AzureClient {
             }
         };
 
-        let response = builder.header(&BLOB_TYPE, "BlockBlob").send().await?;
+        // based on https://learn.microsoft.com/en-us/azure/storage/blobs/concurrency-manage, azure
+        // responds with `Precondition` when any put with a precondition fails, but we promise to
+        // return `AlreadyExists` when that put mode is `Create`.
+        let response = match (builder.header(&BLOB_TYPE, "BlockBlob").send().await, mode) {
+            (Err(crate::Error::Precondition { path, source }), PutMode::Create) => {
+                return Err(crate::Error::AlreadyExists { path, source });
+            }
+            (r, _) => r?,
+        };
+
         Ok(
             get_put_result(response, VERSION_HEADER)
                 .map_err(|source| Error::Metadata { source })?,
         )
     }
 
+    /// Generate the identity of a block in a multipart upload
+    pub(crate) fn new_block_id() -> String {
+        let block_id = u128::from_be_bytes(rand::rng().random());
+        format!("{block_id:032x}")
+    }
+
     /// PUT a block <https://learn.microsoft.com/en-us/rest/api/storageservices/put-block>
     pub(crate) async fn put_block(
         &self,
         path: &Path,
-        _part_idx: usize,
+        content_id: &str,
         payload: PutPayload,
     ) -> Result<PartId> {
-        let part_idx = u128::from_be_bytes(rand::rng().random());
-        let content_id = format!("{part_idx:032x}");
-        let block_id = BASE64_STANDARD.encode(&content_id);
+        let block_id = BASE64_STANDARD.encode(content_id);
 
         self.put_request(path, payload)
             .query(&[("comp", "block"), ("blockid", &block_id)])
@@ -788,7 +801,9 @@ impl AzureClient {
             .send()
             .await?;
 
-        Ok(PartId { content_id })
+        Ok(PartId {
+            content_id: content_id.into(),
+        })
     }
 
     /// PUT a block list <https://learn.microsoft.com/en-us/rest/api/storageservices/put-block-list>
@@ -1154,6 +1169,7 @@ impl GetClient for AzureClient {
     const HEADER_CONFIG: HeaderConfig = HeaderConfig {
         etag_required: true,
         last_modified_required: true,
+        stored_size_header: None,
         version_header: Some(VERSION_HEADER),
         user_defined_metadata_prefix: Some(USER_DEFINED_METADATA_HEADER_PREFIX),
     };
@@ -1294,12 +1310,11 @@ impl ListClient for Arc<AzureClient> {
         // Since Azure returns items in lexicographic order and startFrom is inclusive, the first item
         // (if any) will be exactly == offset (if it exists), or > offset (if it doesn't exist).
         // So we can efficiently remove just the first item if it equals the offset.
-        if let Some(offset) = &opts.offset {
-            if let Some(first) = response.blobs.blobs.first() {
-                if first.name == *offset {
-                    response.blobs.blobs.remove(0);
-                }
-            }
+        if let Some(offset) = &opts.offset
+            && let Some(first) = response.blobs.blobs.first()
+            && first.name == *offset
+        {
+            response.blobs.blobs.remove(0);
         }
 
         let mut result = to_list_result(response, prefix)?;
@@ -2241,6 +2256,41 @@ Authorization: Bearer static-token\r
         let msg = err.to_string();
         assert!(msg.contains("REDACTED"), "{msg}");
         assert!(!msg.contains(&endpoint), "{msg}");
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn test_put_mode_create_translates_precondition_to_already_exists() {
+        let server = crate::client::mock_server::MockServer::new().await;
+        let client = test_client(server.url());
+        let update = PutMode::Update(crate::UpdateVersion {
+            e_tag: Some("\"etag\"".to_string()),
+            version: None,
+        });
+
+        // Real Azure reports a failed put precondition as `412 Precondition Failed`,
+        // Azurite as `409 Conflict`; both must surface as `AlreadyExists` for
+        // `PutMode::Create`, while `PutMode::Update` failures remain `Precondition`
+        for (status, mode, want_already_exists) in [
+            (412, PutMode::Create, true),
+            (409, PutMode::Create, true),
+            (412, update, false),
+        ] {
+            server.push(
+                http::Response::builder()
+                    .status(status)
+                    .body(String::new())
+                    .unwrap(),
+            );
+            let err = client
+                .put_blob(&Path::from("file.txt"), "data".into(), mode.into())
+                .await
+                .unwrap_err();
+            match want_already_exists {
+                true => assert!(matches!(err, crate::Error::AlreadyExists { .. }), "{err}"),
+                false => assert!(matches!(err, crate::Error::Precondition { .. }), "{err}"),
+            }
+        }
     }
 
     #[tokio::test]

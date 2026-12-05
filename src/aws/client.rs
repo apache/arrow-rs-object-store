@@ -392,10 +392,10 @@ impl Request<'_> {
             };
         }
 
-        if !has_content_type {
-            if let Some(value) = self.config.client_options.get_content_type(self.path) {
-                builder = builder.header(CONTENT_TYPE, value);
-            }
+        if !has_content_type
+            && let Some(value) = self.config.client_options.get_content_type(self.path)
+        {
+            builder = builder.header(CONTENT_TYPE, value);
         }
         Self { builder, ..self }
     }
@@ -922,6 +922,7 @@ impl GetClient for S3Client {
     const HEADER_CONFIG: HeaderConfig = HeaderConfig {
         etag_required: false,
         last_modified_required: false,
+        stored_size_header: None,
         version_header: Some(VERSION_HEADER),
         user_defined_metadata_prefix: Some(USER_DEFINED_METADATA_HEADER_PREFIX),
     };
@@ -1012,9 +1013,12 @@ impl ListClient for Arc<S3Client> {
             query.push(("max-keys", max_keys_str.as_ref()))
         }
 
-        let response = self
-            .client
-            .request(Method::GET, &url)
+        let mut builder = self.client.request(Method::GET, &url);
+        if let Some(headers) = self.config.client_options.get_default_headers() {
+            builder = builder.headers(headers.clone());
+        }
+
+        let response = builder
             .extensions(opts.extensions)
             .query(&query)
             .with_aws_sigv4(authorizer, None)?
@@ -1384,6 +1388,34 @@ mod tests {
         let mut ctx = RetryContext::new(&client.config.retry_config);
         let result = client
             .get_request(&mut ctx, &Path::from("test"), GetOptions::default())
+            .await;
+
+        assert!(result.is_ok());
+        mock.shutdown().await;
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn test_default_headers_signed_list_request() {
+        let mock = MockServer::new().await;
+        mock.push_fn(|req| {
+            assert_default_headers_signed(&req);
+            Response::builder()
+                .status(200)
+                .body(
+                    "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                        .to_string(),
+                )
+                .unwrap()
+        });
+
+        let config = default_headers_config(&mock);
+        let client = Arc::new(S3Client::new(
+            config,
+            HttpClient::new(reqwest::Client::new()),
+        ));
+        let result = client
+            .list_request(Some("prefix"), PaginatedListOptions::default())
             .await;
 
         assert!(result.is_ok());

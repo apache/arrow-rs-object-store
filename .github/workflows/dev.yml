@@ -36,8 +36,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
-          python-version: 3.8
+          python-version: '3.x'
       - name: Audit licenses
         run: ./dev/release/run-rat.sh .
