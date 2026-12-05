@@ -24,7 +24,7 @@ readme = "README.md"
 description = "A generic object store interface for uniformly interacting with AWS S3, Google Cloud Storage, Azure Blob Storage and local files."
 keywords = ["object", "storage", "cloud"]
 repository = "https://github.com/apache/arrow-rs-object-store"
-rust-version = "1.85"
+rust-version = "1.95"
 include = ["src/**/*.rs", "README.md", "LICENSE.txt", "NOTICE.txt", "Cargo.toml"]
 
 [package.metadata.docs.rs]
@@ -37,9 +37,8 @@ chrono = { version = "0.4.34", default-features = false, features = ["clock"] }
 futures-core = "0.3"
 futures-util = { version = "0.3", features = ["sink"] }
 http = "1.2.0"
-humantime = "2.1"
 itertools = "0.15.0"
-parking_lot = { version = "0.12" }
+parking_lot = { version = "0.13" }
 percent-encoding = "2.1"
 thiserror = "2.0.2"
 url = "2.2"
@@ -53,7 +52,7 @@ http-body-util = { version = "0.1.2", optional = true }
 httparse = { version = "1.8.0", default-features = false, features = ["std"], optional = true }
 hyper = { version = "1.2", default-features = false, optional = true }
 md-5 = { version = "0.11.0", default-features = false, optional = true }
-quick-xml = { version = "0.41.0", features = ["serialize", "overlapped-lists"], optional = true }
+quick-xml = { version = "0.42.0", features = ["serialize", "overlapped-lists"], optional = true }
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"], optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["http2"], optional = true }
 ring = { version = "0.17", default-features = false, features = ["std"], optional = true }
@@ -68,13 +67,13 @@ tokio = { version = "1.29.0", features = ["sync", "macros", "rt", "time", "io-ut
 tracing = { version = "0.1", optional = true }
 
 [target.'cfg(target_family="unix")'.dependencies]
-nix = { version = "0.31.1", default-features = false, optional = true }
+nix = { version = "0.32.0", default-features = false, optional = true }
 
 [target.'cfg(target_family="windows")'.dependencies]
-windows-sys = { version = "0.61.2", default-features = false, features = ["Win32_Foundation"], optional = true }
+windows-sys = { version = "0.101.0", default-features = false, features = ["Win32_Foundation"], optional = true }
 
 [target.'cfg(target_family="unix")'.dev-dependencies]
-nix = { version = "0.31.1", features = ["fs"] }
+nix = { version = "0.32.0", features = ["fs"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 web-time = { version = "1.1.0" }

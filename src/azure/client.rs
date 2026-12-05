@@ -127,9 +127,10 @@ pub(crate) enum Error {
         reason: String,
     },
 
-    #[error("Error performing list request: {}", source)]
+    #[error("Error performing list request {}: {}", path, source)]
     ListRequest {
         source: crate::client::retry::RetryError,
+        path: String,
     },
 
     #[error("Error getting list response body: {}", source)]
@@ -167,9 +168,9 @@ pub(crate) enum Error {
 impl From<Error> for crate::Error {
     fn from(err: Error) -> Self {
         match err {
-            Error::GetRequest { source, path } | Error::PutRequest { source, path } => {
-                source.error(STORE, path)
-            }
+            Error::GetRequest { source, path }
+            | Error::PutRequest { source, path }
+            | Error::ListRequest { source, path } => source.error(STORE, path),
             _ => Self::Generic {
                 store: STORE,
                 source: Box::new(err),
@@ -409,10 +410,10 @@ impl PutRequest<'_> {
             };
         }
 
-        if !has_content_type {
-            if let Some(value) = self.config.client_options.get_content_type(self.path) {
-                builder = builder.header(&MS_CONTENT_TYPE, value);
-            }
+        if !has_content_type
+            && let Some(value) = self.config.client_options.get_content_type(self.path)
+        {
+            builder = builder.header(&MS_CONTENT_TYPE, value);
         }
         Self { builder, ..self }
     }
@@ -1169,6 +1170,7 @@ impl GetClient for AzureClient {
     const HEADER_CONFIG: HeaderConfig = HeaderConfig {
         etag_required: true,
         last_modified_required: true,
+        stored_size_header: None,
         version_header: Some(VERSION_HEADER),
         user_defined_metadata_prefix: Some(USER_DEFINED_METADATA_HEADER_PREFIX),
     };
@@ -1290,7 +1292,10 @@ impl ListClient for Arc<AzureClient> {
             .sensitive(sensitive)
             .send()
             .await
-            .map_err(|source| Error::ListRequest { source })?;
+            .map_err(|source| Error::ListRequest {
+                source,
+                path: prefix.unwrap_or_default().to_string(),
+            })?;
 
         let (parts, body) = response.into_parts();
 
@@ -1309,12 +1314,11 @@ impl ListClient for Arc<AzureClient> {
         // Since Azure returns items in lexicographic order and startFrom is inclusive, the first item
         // (if any) will be exactly == offset (if it exists), or > offset (if it doesn't exist).
         // So we can efficiently remove just the first item if it equals the offset.
-        if let Some(offset) = &opts.offset {
-            if let Some(first) = response.blobs.blobs.first() {
-                if first.name == *offset {
-                    response.blobs.blobs.remove(0);
-                }
-            }
+        if let Some(offset) = &opts.offset
+            && let Some(first) = response.blobs.blobs.first()
+            && first.name == *offset
+        {
+            response.blobs.blobs.remove(0);
         }
 
         let mut result = to_list_result(response, prefix)?;
@@ -2370,5 +2374,26 @@ Time:2018-06-14T16:46:54.6040685Z</Message></Error>\r
         assert_eq!(paths[2].as_ref(), path);
         assert_eq!("404", code);
         assert_eq!("The specified blob does not exist.", reason);
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn test_list_error_status_mapping() {
+        let mock = crate::client::mock_server::MockServer::new().await;
+        let store = crate::azure::MicrosoftAzureBuilder::new()
+            .with_account("testaccount")
+            .with_container_name("testcontainer")
+            .with_allow_http(true)
+            .with_skip_signature(true)
+            .with_endpoint(mock.url().to_string())
+            .with_retry(RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+
+        crate::client::mock_server::assert_list_error_mapping(&mock, &store, STORE).await;
+        mock.shutdown().await;
     }
 }

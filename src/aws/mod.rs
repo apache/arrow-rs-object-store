@@ -46,7 +46,7 @@ use crate::client::list::{ListClient, ListClientExt};
 use crate::multipart::{MultipartStore, PartId};
 use crate::retry::{MultipartRetry, RetryPolicy};
 use crate::signer::{SignedUrlOptions, Signer};
-use crate::util::{STRICT_ENCODE_SET, validate_signed_url_extras};
+use crate::util::{STRICT_ENCODE_SET, STRICT_PATH_ENCODE_SET, validate_signed_url_extras};
 use crate::{
     CopyMode, CopyOptions, Error, GetOptions, GetResult, ListResult, MultipartId, MultipartUpload,
     ObjectMeta, ObjectStore, Path, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
@@ -71,9 +71,6 @@ pub use precondition::{S3ConditionalPut, S3CopyIfNotExists};
 
 #[cfg(all(feature = "reqwest", not(target_arch = "wasm32")))]
 pub use resolve::resolve_bucket_region;
-
-/// This struct is used to maintain the URI path encoding
-const STRICT_PATH_ENCODE_SET: percent_encoding::AsciiSet = STRICT_ENCODE_SET.remove(b'/');
 
 const STORE: &str = "S3";
 
@@ -258,7 +255,21 @@ impl ObjectStore for AmazonS3 {
                 implementer: self.to_string(),
             }),
             (PutMode::Create, S3ConditionalPut::ETagMatch) => {
-                match request.header(&IF_NONE_MATCH, "*").do_put().await {
+                match request
+                    .header(&IF_NONE_MATCH, "*")
+                    // Real S3 can report 409 Conflict when a concurrent delete
+                    // of the key completes before this write does. Nothing was
+                    // written in that case, so the request is safe to retry.
+                    //
+                    // From the `If-None-Match` documentation of PutObject:
+                    // "If a conflicting operation occurs during the upload S3
+                    // returns a 409 ConditionalRequestConflict response. On a
+                    // 409 failure you should retry the upload."
+                    // https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html
+                    .retry_on_conflict(true)
+                    .do_put()
+                    .await
+                {
                     // Technically If-None-Match should return NotModified but some stores,
                     // such as R2, instead return PreconditionFailed
                     // https://developers.cloudflare.com/r2/api/s3/extensions/#conditional-operations-in-putobject
