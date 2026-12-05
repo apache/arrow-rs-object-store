@@ -127,7 +127,7 @@ pub(crate) enum Error {
         reason: String,
     },
 
-    #[error("Error performing list request {}: {}", path, source)]
+    #[error("Error performing list request: {}", source)]
     ListRequest {
         source: crate::client::retry::RetryError,
         path: String,
@@ -2379,9 +2379,6 @@ Time:2018-06-14T16:46:54.6040685Z</Message></Error>\r
     #[cfg(feature = "reqwest")]
     #[tokio::test]
     async fn test_list_error_status_mapping() {
-        use crate::ObjectStore;
-        use futures_util::TryStreamExt;
-
         let mock = crate::client::mock_server::MockServer::new().await;
         let store = crate::azure::MicrosoftAzureBuilder::new()
             .with_account("testaccount")
@@ -2396,53 +2393,7 @@ Time:2018-06-14T16:46:54.6040685Z</Message></Error>\r
             .build()
             .unwrap();
 
-        let prefix = Path::from("prefix");
-        let cases: [(http::StatusCode, Option<&Path>, &str); 4] = [
-            (http::StatusCode::FORBIDDEN, Some(&prefix), "prefix/"),
-            (http::StatusCode::NOT_FOUND, None, ""),
-            (http::StatusCode::UNAUTHORIZED, Some(&prefix), "prefix/"),
-            (http::StatusCode::INTERNAL_SERVER_ERROR, None, ""),
-        ];
-
-        for (status, req_prefix, expected_path) in cases {
-            for use_delimiter in [false, true] {
-                mock.push(
-                    http::Response::builder()
-                        .status(status)
-                        .body(String::new())
-                        .unwrap(),
-                );
-                let err = if use_delimiter {
-                    store.list_with_delimiter(req_prefix).await.unwrap_err()
-                } else {
-                    store
-                        .list(req_prefix)
-                        .try_collect::<Vec<_>>()
-                        .await
-                        .unwrap_err()
-                };
-                match status {
-                    http::StatusCode::FORBIDDEN => assert!(
-                        matches!(err, crate::Error::PermissionDenied { ref path, .. } if path == expected_path),
-                        "expected PermissionDenied({expected_path:?}), got {err:?}"
-                    ),
-                    http::StatusCode::NOT_FOUND => assert!(
-                        matches!(err, crate::Error::NotFound { ref path, .. } if path == expected_path),
-                        "expected NotFound({expected_path:?}), got {err:?}"
-                    ),
-                    http::StatusCode::UNAUTHORIZED => assert!(
-                        matches!(err, crate::Error::Unauthenticated { ref path, .. } if path == expected_path),
-                        "expected Unauthenticated({expected_path:?}), got {err:?}"
-                    ),
-                    http::StatusCode::INTERNAL_SERVER_ERROR => assert!(
-                        matches!(err, crate::Error::Generic { store, .. } if store == STORE),
-                        "expected Generic({STORE}), got {err:?}"
-                    ),
-                    _ => unreachable!(),
-                }
-            }
-        }
-
+        crate::client::mock_server::assert_list_error_mapping(&mock, &store, STORE).await;
         mock.shutdown().await;
     }
 }
