@@ -218,6 +218,13 @@ impl AsyncBufRead for BufReader {
 /// Up to `capacity` bytes will be buffered in memory, and flushed on shutdown
 /// using [`ObjectStore::put_opts`]. If `capacity` is exceeded, data will instead be
 /// streamed using [`ObjectStore::put_multipart_opts`].
+///
+/// # Errors
+///
+/// Once any operation errors, all subsequent operations also will also error.
+///
+/// After error, [`BufWriter::abort`] may still be called (e.g. to clean up
+/// parts of a multipart upload that were already uploaded).
 pub struct BufWriter {
     capacity: usize,
     max_concurrency: usize,
@@ -242,11 +249,16 @@ enum BufWriterState {
     /// [`ObjectStore::put_multipart_opts`]
     Prepare(BoxFuture<'static, crate::Result<WriteMultipart>>),
     /// Write to a multipart upload
-    Write(Option<WriteMultipart>),
-    /// [`ObjectStore::put_opts`]
+    Write(WriteMultipart),
+    /// [`ObjectStore::put_opts`] or [`WriteMultipart::finish`]
     Flush(BoxFuture<'static, crate::Result<()>>),
+    /// The writer was shut down or aborted
+    Closed,
     /// A previous operation returned an error, leaving the writer unusable
-    Errored,
+    ///
+    /// Holds any in-progress multipart upload, so [`BufWriter::abort`] can
+    /// clean it up
+    Errored(Option<WriteMultipart>),
 }
 
 /// The error returned when a [`BufWriter`] is used after a previous operation
@@ -256,6 +268,15 @@ fn errored_writer() -> crate::Error {
     crate::Error::Generic {
         store: "BufWriter",
         source: "BufWriter cannot be used after a previous error".into(),
+    }
+}
+
+/// The error returned when a [`BufWriter`] is used after it has been shut
+/// down or aborted
+fn closed_writer() -> crate::Error {
+    crate::Error::Generic {
+        store: "BufWriter",
+        source: "BufWriter has already been shut down or aborted".into(),
     }
 }
 
@@ -317,77 +338,127 @@ impl BufWriter {
         }
     }
 
+    /// If in [`BufWriterState::Buffer`], begin creating a multipart upload
+    /// containing the buffered data, moving to [`BufWriterState::Prepare`]
+    fn start_multipart(&mut self) {
+        let BufWriterState::Buffer(path, buffer) = &mut self.state else {
+            return;
+        };
+        let buffer = std::mem::take(buffer);
+        let path = std::mem::take(path);
+        let opts = PutMultipartOptions {
+            attributes: self.attributes.take().unwrap_or_default(),
+            tags: self.tags.take().unwrap_or_default(),
+            extensions: self.extensions.take().unwrap_or_default(),
+        };
+        let store = Arc::clone(&self.store);
+        let cap = self.capacity;
+        self.state = BufWriterState::Prepare(Box::pin(async move {
+            let upload = store.put_multipart_opts(&path, opts).await?;
+            let mut chunked = WriteMultipart::new_with_chunk_size(upload, cap);
+            for chunk in buffer.freeze() {
+                chunked.put(chunk);
+            }
+            Ok(chunked)
+        }));
+    }
+
+    /// If in [`BufWriterState::Prepare`], wait for the multipart upload to be
+    /// created, moving to [`BufWriterState::Write`] on success and
+    /// [`BufWriterState::Errored`] on failure.
+    ///
+    /// Returns `Ready(Ok(()))` immediately in any other state.
+    fn poll_prepare(&mut self, cx: &mut Context<'_>) -> Poll<crate::Result<()>> {
+        if let BufWriterState::Prepare(f) = &mut self.state {
+            match ready!(f.poll_unpin(cx)) {
+                Ok(write) => self.state = BufWriterState::Write(write),
+                Err(e) => {
+                    self.set_errored();
+                    return Poll::Ready(Err(e));
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    /// Move to [`BufWriterState::Errored`], retaining any in-progress
+    /// multipart upload so that [`Self::abort`] can clean it up
+    fn set_errored(&mut self) {
+        let upload = match std::mem::replace(&mut self.state, BufWriterState::Closed) {
+            BufWriterState::Write(upload) => Some(upload),
+            _ => None,
+        };
+        self.state = BufWriterState::Errored(upload);
+    }
+
     /// Write data to the writer in [`Bytes`].
     ///
     /// Unlike [`AsyncWrite::poll_write`], `put` can write data without extra copying.
     ///
     /// This API is recommended while the data source generates [`Bytes`].
+    ///
+    /// # Errors
+    ///
+    /// See the [type level documentation](Self#errors) for details.
     pub async fn put(&mut self, bytes: Bytes) -> crate::Result<()> {
         loop {
+            // Rust's async API makes it possible to call `put` before a
+            // previous `poll_write` returned `Ready`, so there may be a
+            // multipart upload still being created
+            std::future::poll_fn(|cx| self.poll_prepare(cx)).await?;
             return match &mut self.state {
-                BufWriterState::Write(Some(write)) => {
-                    write.wait_for_capacity(self.max_concurrency).await?;
+                BufWriterState::Write(write) => {
+                    if let Err(e) = write.wait_for_capacity(self.max_concurrency).await {
+                        self.set_errored();
+                        return Err(e);
+                    }
                     write.put(bytes);
                     Ok(())
                 }
-                BufWriterState::Write(None) | BufWriterState::Flush(_) => {
-                    panic!("Already shut down")
-                }
-                BufWriterState::Errored => Err(errored_writer()),
-                // NOTE
-                //
-                // This case should never happen in practice, but rust async API does
-                // make it possible for users to call `put` before `poll_write` returns `Ready`.
-                //
-                // We allow such usage by `await` the future and continue the loop.
-                BufWriterState::Prepare(f) => match f.await {
-                    Ok(write) => {
-                        self.state = BufWriterState::Write(Some(write));
+                BufWriterState::Buffer(_, b) => {
+                    if b.content_length().saturating_add(bytes.len()) >= self.capacity {
+                        self.start_multipart();
                         continue;
                     }
-                    Err(e) => {
-                        self.state = BufWriterState::Errored;
-                        Err(e)
-                    }
-                },
-                BufWriterState::Buffer(path, b) => {
-                    if b.content_length().saturating_add(bytes.len()) < self.capacity {
-                        b.push(bytes);
-                        Ok(())
-                    } else {
-                        let buffer = std::mem::take(b);
-                        let path = std::mem::take(path);
-                        let opts = PutMultipartOptions {
-                            attributes: self.attributes.take().unwrap_or_default(),
-                            tags: self.tags.take().unwrap_or_default(),
-                            extensions: self.extensions.take().unwrap_or_default(),
-                        };
-                        let upload = self.store.put_multipart_opts(&path, opts).await?;
-                        let mut chunked =
-                            WriteMultipart::new_with_chunk_size(upload, self.capacity);
-                        for chunk in buffer.freeze() {
-                            chunked.put(chunk);
-                        }
-                        chunked.put(bytes);
-                        self.state = BufWriterState::Write(Some(chunked));
-                        Ok(())
-                    }
+                    b.push(bytes);
+                    Ok(())
                 }
+                BufWriterState::Prepare(_) => continue,
+                BufWriterState::Flush(_) | BufWriterState::Closed => Err(closed_writer()),
+                BufWriterState::Errored(_) => Err(errored_writer()),
             };
         }
     }
 
     /// Abort this writer, cleaning up any partially uploaded state
     ///
-    /// # Panic
+    /// The writer can not be used after it has been aborted: any subsequent
+    /// call returns an error.
     ///
-    /// Panics if this writer has already been shutdown or aborted
+    /// If `abort` is called after a previous operation has returned an
+    /// error, any in-progress multipart uploads are cleaned up.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying store fails to abort the upload, or
+    /// if this writer has already been shut down or aborted.
     pub async fn abort(&mut self) -> crate::Result<()> {
-        match &mut self.state {
-            BufWriterState::Buffer(_, _) | BufWriterState::Prepare(_) => Ok(()),
-            BufWriterState::Flush(_) => panic!("Already shut down"),
-            BufWriterState::Write(x) => x.take().unwrap().abort().await,
-            BufWriterState::Errored => Err(errored_writer()),
+        match std::mem::replace(&mut self.state, BufWriterState::Closed) {
+            BufWriterState::Buffer(_, _) | BufWriterState::Errored(None) => Ok(()),
+            // Wait for the upload to be created so that it can be aborted
+            BufWriterState::Prepare(f) => match f.await {
+                Ok(upload) => upload.abort().await,
+                Err(_) => Ok(()),
+            },
+            BufWriterState::Write(upload) | BufWriterState::Errored(Some(upload)) => {
+                upload.abort().await
+            }
+            BufWriterState::Flush(f) => {
+                // A shutdown is in progress and can not be aborted
+                self.state = BufWriterState::Flush(f);
+                Err(closed_writer())
+            }
+            BufWriterState::Closed => Err(closed_writer()),
         }
     }
 }
@@ -401,87 +472,49 @@ impl AsyncWrite for BufWriter {
         let cap = self.capacity;
         let max_concurrency = self.max_concurrency;
         loop {
+            ready!(self.poll_prepare(cx))?;
             return match &mut self.state {
-                BufWriterState::Write(Some(write)) => {
-                    ready!(write.poll_for_capacity(cx, max_concurrency))?;
+                BufWriterState::Write(write) => {
+                    if let Err(e) = ready!(write.poll_for_capacity(cx, max_concurrency)) {
+                        self.set_errored();
+                        return Poll::Ready(Err(e.into()));
+                    }
                     write.write(buf);
                     Poll::Ready(Ok(buf.len()))
                 }
-                BufWriterState::Write(None) | BufWriterState::Flush(_) => {
-                    panic!("Already shut down")
-                }
-                BufWriterState::Errored => Poll::Ready(Err(errored_writer().into())),
-                BufWriterState::Prepare(f) => match ready!(f.poll_unpin(cx)) {
-                    Ok(write) => {
-                        self.state = BufWriterState::Write(Some(write));
-                        continue;
-                    }
-                    Err(e) => {
-                        self.state = BufWriterState::Errored;
-                        Poll::Ready(Err(e.into()))
-                    }
-                },
-                BufWriterState::Buffer(path, b) => {
+                BufWriterState::Buffer(_, b) => {
                     if b.content_length().saturating_add(buf.len()) >= cap {
-                        let buffer = std::mem::take(b);
-                        let path = std::mem::take(path);
-                        let opts = PutMultipartOptions {
-                            attributes: self.attributes.take().unwrap_or_default(),
-                            tags: self.tags.take().unwrap_or_default(),
-                            extensions: self.extensions.take().unwrap_or_default(),
-                        };
-                        let store = Arc::clone(&self.store);
-                        self.state = BufWriterState::Prepare(Box::pin(async move {
-                            let upload = store.put_multipart_opts(&path, opts).await?;
-                            let mut chunked = WriteMultipart::new_with_chunk_size(upload, cap);
-                            for chunk in buffer.freeze() {
-                                chunked.put(chunk);
-                            }
-                            Ok(chunked)
-                        }));
+                        self.start_multipart();
                         continue;
                     }
                     b.extend_from_slice(buf);
                     Poll::Ready(Ok(buf.len()))
                 }
+                BufWriterState::Prepare(_) => continue,
+                BufWriterState::Flush(_) | BufWriterState::Closed => {
+                    Poll::Ready(Err(closed_writer().into()))
+                }
+                BufWriterState::Errored(_) => Poll::Ready(Err(errored_writer().into())),
             };
         }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
-        loop {
-            return match &mut self.state {
-                BufWriterState::Write(_) | BufWriterState::Buffer(_, _) => Poll::Ready(Ok(())),
-                BufWriterState::Flush(_) => panic!("Already shut down"),
-                BufWriterState::Errored => Poll::Ready(Err(errored_writer().into())),
-                BufWriterState::Prepare(f) => match ready!(f.poll_unpin(cx)) {
-                    Ok(write) => {
-                        self.state = BufWriterState::Write(Some(write));
-                        continue;
-                    }
-                    Err(e) => {
-                        self.state = BufWriterState::Errored;
-                        Poll::Ready(Err(e.into()))
-                    }
-                },
-            };
-        }
+        ready!(self.poll_prepare(cx))?;
+        Poll::Ready(match &self.state {
+            BufWriterState::Buffer(_, _)
+            | BufWriterState::Prepare(_)
+            | BufWriterState::Write(_) => Ok(()),
+            BufWriterState::Flush(_) | BufWriterState::Closed => Err(closed_writer().into()),
+            BufWriterState::Errored(_) => Err(errored_writer().into()),
+        })
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         loop {
-            match &mut self.state {
-                BufWriterState::Errored => return Poll::Ready(Err(errored_writer().into())),
-                BufWriterState::Prepare(f) => match ready!(f.poll_unpin(cx)) {
-                    Ok(write) => self.state = BufWriterState::Write(Some(write)),
-                    Err(e) => {
-                        self.state = BufWriterState::Errored;
-                        return Poll::Ready(Err(e.into()));
-                    }
-                },
-                BufWriterState::Buffer(p, b) => {
-                    let buf = std::mem::take(b);
-                    let path = std::mem::take(p);
+            ready!(self.poll_prepare(cx))?;
+            self.state = match std::mem::replace(&mut self.state, BufWriterState::Closed) {
+                BufWriterState::Buffer(path, buf) => {
                     let opts = PutOptions {
                         attributes: self.attributes.take().unwrap_or_default(),
                         tags: self.tags.take().unwrap_or_default(),
@@ -489,34 +522,35 @@ impl AsyncWrite for BufWriter {
                         ..Default::default()
                     };
                     let store = Arc::clone(&self.store);
-                    self.state = BufWriterState::Flush(Box::pin(async move {
+                    BufWriterState::Flush(Box::pin(async move {
                         store.put_opts(&path, buf.into(), opts).await?;
                         Ok(())
-                    }));
+                    }))
                 }
-                BufWriterState::Flush(f) => {
-                    let res = ready!(f.poll_unpin(cx));
-                    if res.is_err() {
-                        self.state = BufWriterState::Errored;
+                BufWriterState::Write(upload) => BufWriterState::Flush(Box::pin(async move {
+                    upload.finish().await?;
+                    Ok(())
+                })),
+                BufWriterState::Flush(mut f) => match f.poll_unpin(cx) {
+                    Poll::Pending => {
+                        self.state = BufWriterState::Flush(f);
+                        return Poll::Pending;
                     }
-                    return Poll::Ready(res.map_err(std::io::Error::from));
+                    // The state is already `Closed`
+                    Poll::Ready(Ok(())) => return Poll::Ready(Ok(())),
+                    Poll::Ready(Err(e)) => {
+                        self.set_errored();
+                        return Poll::Ready(Err(e.into()));
+                    }
+                },
+                BufWriterState::Closed => return Poll::Ready(Err(closed_writer().into())),
+                BufWriterState::Errored(upload) => {
+                    self.state = BufWriterState::Errored(upload);
+                    return Poll::Ready(Err(errored_writer().into()));
                 }
-                BufWriterState::Write(x) => {
-                    let upload = x.take().ok_or_else(|| {
-                        std::io::Error::new(
-                            ErrorKind::InvalidInput,
-                            "Cannot shutdown a writer that has already been shut down",
-                        )
-                    })?;
-                    self.state = BufWriterState::Flush(
-                        async move {
-                            upload.finish().await?;
-                            Ok(())
-                        }
-                        .boxed(),
-                    )
-                }
-            }
+                // `poll_prepare` above never leaves the writer in this state
+                BufWriterState::Prepare(f) => BufWriterState::Prepare(f),
+            };
         }
     }
 }
@@ -537,8 +571,11 @@ mod tests {
     use crate::memory::InMemory;
     use crate::path::Path;
     use crate::{Attribute, GetOptions, ObjectStoreExt};
+    use crate::{MultipartUpload, UploadPart};
+    use futures_util::StreamExt;
     use futures_util::stream::BoxStream;
     use itertools::Itertools;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
     #[tokio::test]
@@ -701,37 +738,98 @@ mod tests {
         assert_eq!(response.bytes().await.unwrap(), (0..40).collect_vec());
     }
 
-    /// An [`ObjectStore`] that always fails [`ObjectStore::put_multipart_opts`],
-    /// delegating every other operation to an inner [`InMemory`] store.
-    #[derive(Debug)]
-    struct FailMultipartInit(InMemory);
+    /// An [`ObjectStore`] wrapping an [`InMemory`] store that can be configured
+    /// to fail parts of a multipart upload
+    #[derive(Debug, Default)]
+    struct FailingStore {
+        inner: InMemory,
+        /// Fail [`ObjectStore::put_multipart_opts`]
+        fail_multipart_init: bool,
+        /// Fail [`MultipartUpload::put_part`]
+        fail_put_part: bool,
+        /// Return `Pending` once from [`ObjectStore::put_multipart_opts`]
+        slow_multipart_init: bool,
+        /// The number of times [`MultipartUpload::abort`] was called
+        aborted: Arc<AtomicUsize>,
+    }
 
-    impl std::fmt::Display for FailMultipartInit {
+    impl FailingStore {
+        fn aborted(&self) -> usize {
+            self.aborted.load(AtomicOrdering::SeqCst)
+        }
+
+        async fn is_empty(&self) -> bool {
+            self.inner.list(None).next().await.is_none()
+        }
+    }
+
+    impl std::fmt::Display for FailingStore {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "FailMultipartInit")
+            write!(f, "FailingStore")
+        }
+    }
+
+    #[derive(Debug)]
+    struct FailingUpload {
+        inner: Box<dyn MultipartUpload>,
+        fail_put_part: bool,
+        aborted: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl MultipartUpload for FailingUpload {
+        fn put_part(&mut self, data: crate::PutPayload) -> UploadPart {
+            if self.fail_put_part {
+                return Box::pin(async {
+                    Err(crate::Error::Generic {
+                        store: "FailingStore",
+                        source: "part upload failed".into(),
+                    })
+                });
+            }
+            self.inner.put_part(data)
+        }
+
+        async fn complete(&mut self) -> crate::Result<crate::PutResult> {
+            self.inner.complete().await
+        }
+
+        async fn abort(&mut self) -> crate::Result<()> {
+            self.aborted.fetch_add(1, AtomicOrdering::SeqCst);
+            self.inner.abort().await
         }
     }
 
     #[async_trait::async_trait]
-    impl ObjectStore for FailMultipartInit {
+    impl ObjectStore for FailingStore {
         async fn put_opts(
             &self,
             location: &Path,
             payload: crate::PutPayload,
             opts: crate::PutOptions,
         ) -> crate::Result<crate::PutResult> {
-            self.0.put_opts(location, payload, opts).await
+            self.inner.put_opts(location, payload, opts).await
         }
 
         async fn put_multipart_opts(
             &self,
-            _location: &Path,
-            _opts: crate::PutMultipartOptions,
-        ) -> crate::Result<Box<dyn crate::MultipartUpload>> {
-            Err(crate::Error::Generic {
-                store: "FailMultipartInit",
-                source: "multipart upload initialisation failed".into(),
-            })
+            location: &Path,
+            opts: crate::PutMultipartOptions,
+        ) -> crate::Result<Box<dyn MultipartUpload>> {
+            if self.slow_multipart_init {
+                tokio::task::yield_now().await;
+            }
+            if self.fail_multipart_init {
+                return Err(crate::Error::Generic {
+                    store: "FailingStore",
+                    source: "multipart upload initialization failed".into(),
+                });
+            }
+            Ok(Box::new(FailingUpload {
+                inner: self.inner.put_multipart_opts(location, opts).await?,
+                fail_put_part: self.fail_put_part,
+                aborted: Arc::clone(&self.aborted),
+            }))
         }
 
         async fn get_opts(
@@ -739,28 +837,28 @@ mod tests {
             location: &Path,
             options: GetOptions,
         ) -> crate::Result<crate::GetResult> {
-            self.0.get_opts(location, options).await
+            self.inner.get_opts(location, options).await
         }
 
         fn delete_stream(
             &self,
             locations: BoxStream<'static, crate::Result<Path>>,
         ) -> BoxStream<'static, crate::Result<Path>> {
-            self.0.delete_stream(locations)
+            self.inner.delete_stream(locations)
         }
 
         fn list(
             &self,
             prefix: Option<&Path>,
         ) -> BoxStream<'static, crate::Result<crate::ObjectMeta>> {
-            self.0.list(prefix)
+            self.inner.list(prefix)
         }
 
         async fn list_with_delimiter(
             &self,
             prefix: Option<&Path>,
         ) -> crate::Result<crate::ListResult> {
-            self.0.list_with_delimiter(prefix).await
+            self.inner.list_with_delimiter(prefix).await
         }
 
         async fn copy_opts(
@@ -769,7 +867,22 @@ mod tests {
             to: &Path,
             options: crate::CopyOptions,
         ) -> crate::Result<()> {
-            self.0.copy_opts(from, to, options).await
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    const ERRORED: &str = "BufWriter cannot be used after a previous error";
+    const CLOSED: &str = "BufWriter has already been shut down or aborted";
+
+    /// Asserts that `result` is an error whose message contains `expected`
+    #[track_caller]
+    fn assert_err<T: std::fmt::Debug, E: std::fmt::Display>(result: Result<T, E>, expected: &str) {
+        match result {
+            Ok(v) => panic!("expected error containing {expected:?}, got Ok({v:?})"),
+            Err(e) => {
+                let e = e.to_string();
+                assert!(e.contains(expected), "expected {expected:?} in {e:?}");
+            }
         }
     }
 
@@ -781,28 +894,127 @@ mod tests {
     /// on the writer must instead surface an error.
     #[tokio::test]
     async fn test_buf_writer_reuse_after_error_returns_error() {
-        let store = Arc::new(FailMultipartInit(InMemory::new())) as Arc<dyn ObjectStore>;
+        let store = Arc::new(FailingStore {
+            fail_multipart_init: true,
+            ..Default::default()
+        });
         let path = Path::from("panic-repro");
+        let init_failed = "multipart upload initialization failed";
 
         // A capacity of 1 forces the first write to transition into a multipart
-        // upload, whose initialisation fails via `put_multipart_opts`.
-        let mut writer = BufWriter::with_capacity(Arc::clone(&store), path.clone(), 1);
-        let err = writer.write_all(b"trigger-prepare-error").await;
-        assert!(err.is_err(), "expected the multipart init error to surface");
-
-        // Previously panicked; shutdown after an error must now return an error.
-        let err = writer.shutdown().await;
-        assert!(
-            err.is_err(),
-            "shutdown after an error should return an error"
+        // upload, whose initialization fails via `put_multipart_opts`.
+        let mut writer = BufWriter::with_capacity(Arc::clone(&store) as _, path.clone(), 1);
+        assert_err(
+            writer.write_all(b"trigger-prepare-error").await,
+            init_failed,
         );
 
-        // Writing again after an error must also return an error rather than panic.
-        let mut writer = BufWriter::with_capacity(store, path, 1);
-        assert!(writer.write_all(b"trigger-prepare-error").await.is_err());
-        assert!(
-            writer.write_all(b"second-write").await.is_err(),
-            "write after an error should return an error"
-        );
+        // Previously panicked; any use after an error must now return an error.
+        assert_err(writer.write_all(b"second-write").await, ERRORED);
+        assert_err(writer.put(Bytes::from_static(b"put")).await, ERRORED);
+        assert_err(writer.flush().await, ERRORED);
+        assert_err(writer.shutdown().await, ERRORED);
+
+        // The same applies when the failing write was made using `put`
+        let mut writer = BufWriter::with_capacity(Arc::clone(&store) as _, path, 1);
+        let bytes = Bytes::from_static(b"trigger-prepare-error");
+        assert_err(writer.put(bytes.clone()).await, init_failed);
+        assert_err(writer.put(bytes).await, ERRORED);
+        assert_err(writer.shutdown().await, ERRORED);
+
+        // There is nothing to clean up, so abort succeeds
+        writer.abort().await.unwrap();
+        assert_eq!(store.aborted(), 0);
+        assert!(store.is_empty().await);
+    }
+
+    #[tokio::test]
+    async fn test_buf_writer_part_upload_error() {
+        let store = Arc::new(FailingStore {
+            fail_put_part: true,
+            ..Default::default()
+        });
+        let path = Path::from("file.txt");
+
+        let mut writer =
+            BufWriter::with_capacity(Arc::clone(&store) as _, path, 1).with_max_concurrency(1);
+        // Starts the multipart upload and the (failing) upload of the parts
+        writer.write_all(b"data").await.unwrap();
+        // The next write observes the failure when waiting for capacity
+        assert_err(writer.write_all(b"data").await, "part upload failed");
+
+        // The writer must not go on to complete an upload with missing parts
+        assert_err(writer.write_all(b"data").await, ERRORED);
+        assert_err(writer.shutdown().await, ERRORED);
+
+        // Abort still cleans up the multipart upload
+        assert_eq!(store.aborted(), 0);
+        writer.abort().await.unwrap();
+        assert_eq!(store.aborted(), 1);
+        assert!(store.is_empty().await);
+    }
+
+    #[tokio::test]
+    async fn test_buf_writer_use_after_shutdown() {
+        // capacity 30: a single put
+        // capacity of 1: a multipart upload
+        for capacity in [30, 1] {
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            let path = Path::from("file.txt");
+
+            let mut writer = BufWriter::with_capacity(Arc::clone(&store), path.clone(), capacity);
+            writer.write_all(b"data").await.unwrap();
+            writer.shutdown().await.unwrap(); // shutdown early
+
+            assert_err(writer.write_all(b"data").await, CLOSED);
+            assert_err(writer.put(Bytes::from_static(b"data")).await, CLOSED);
+            assert_err(writer.flush().await, CLOSED);
+            assert_err(writer.shutdown().await, CLOSED);
+            assert_err(writer.abort().await, CLOSED);
+
+            // The object is unaffected
+            let data = store.get(&path).await.unwrap().bytes().await.unwrap();
+            assert_eq!(data.as_ref(), b"data");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_buf_writer_use_after_abort() {
+        // A capacity of 30 is still buffering, a capacity of 1 is a multipart upload
+        for (capacity, expected_aborts) in [(30, 0), (1, 1)] {
+            let store = Arc::new(FailingStore::default());
+            let path = Path::from("file.txt");
+
+            let mut writer = BufWriter::with_capacity(Arc::clone(&store) as _, path, capacity);
+            writer.write_all(b"data").await.unwrap();
+            writer.abort().await.unwrap();
+            assert_eq!(store.aborted(), expected_aborts);
+
+            assert_err(writer.abort().await, CLOSED);
+            assert_err(writer.write_all(b"data").await, CLOSED);
+            assert_err(writer.shutdown().await, CLOSED);
+            assert_eq!(store.aborted(), expected_aborts);
+            assert!(store.is_empty().await);
+        }
+    }
+
+    /// Aborting while the multipart upload is still being created must abort
+    /// the upload rather
+    #[tokio::test]
+    async fn test_buf_writer_abort_during_prepare() {
+        let store = Arc::new(FailingStore {
+            slow_multipart_init: true,
+            ..Default::default()
+        });
+        let path = Path::from("file.txt");
+
+        let mut writer = BufWriter::with_capacity(Arc::clone(&store) as _, path, 1);
+        // Cancel the write while the multipart upload is being created
+        assert!(writer.write_all(b"data").now_or_never().is_none());
+
+        writer.abort().await.unwrap();
+        assert_eq!(store.aborted(), 1);
+        assert_err(writer.shutdown().await, CLOSED);
+        assert!(store.is_empty().await);
     }
 }
