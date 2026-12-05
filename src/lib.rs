@@ -1773,13 +1773,13 @@ impl GetOptions {
                     source: format!("{etag} does not match {m}").into(),
                 });
             }
-        } else if let Some(date) = self.if_unmodified_since {
-            if last_modified > date {
-                return Err(Error::Precondition {
-                    path: meta.location.to_string(),
-                    source: format!("{date} < {last_modified}").into(),
-                });
-            }
+        } else if let Some(date) = self.if_unmodified_since
+            && last_modified > date
+        {
+            return Err(Error::Precondition {
+                path: meta.location.to_string(),
+                source: format!("{date} < {last_modified}").into(),
+            });
         }
 
         if let Some(m) = &self.if_none_match {
@@ -1789,13 +1789,13 @@ impl GetOptions {
                     source: format!("{etag} matches {m}").into(),
                 });
             }
-        } else if let Some(date) = self.if_modified_since {
-            if last_modified <= date {
-                return Err(Error::NotModified {
-                    path: meta.location.to_string(),
-                    source: format!("{date} >= {last_modified}").into(),
-                });
-            }
+        } else if let Some(date) = self.if_modified_since
+            && last_modified <= date
+        {
+            return Err(Error::NotModified {
+                path: meta.location.to_string(),
+                source: format!("{date} >= {last_modified}").into(),
+            });
         }
         Ok(())
     }
