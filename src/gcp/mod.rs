@@ -503,6 +503,74 @@ mod test {
         mock.shutdown().await;
     }
 
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn test_list_error_status_mapping() {
+        use futures_util::TryStreamExt;
+
+        let mock = MockServer::new().await;
+        let store = GoogleCloudStorageBuilder::new()
+            .with_bucket_name("test-bucket")
+            .with_base_url(mock.url())
+            .with_client_options(ClientOptions::new().with_allow_http(true))
+            .with_skip_signature(true)
+            .with_retry(crate::RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+
+        let prefix = Path::from("prefix");
+        let cases: [(http::StatusCode, Option<&Path>, &str); 4] = [
+            (http::StatusCode::FORBIDDEN, Some(&prefix), "prefix/"),
+            (http::StatusCode::NOT_FOUND, None, ""),
+            (http::StatusCode::UNAUTHORIZED, Some(&prefix), "prefix/"),
+            (http::StatusCode::INTERNAL_SERVER_ERROR, None, ""),
+        ];
+
+        for (status, req_prefix, expected_path) in cases {
+            for use_delimiter in [false, true] {
+                mock.push(
+                    Response::builder()
+                        .status(status)
+                        .body(String::new())
+                        .unwrap(),
+                );
+                let err = if use_delimiter {
+                    store.list_with_delimiter(req_prefix).await.unwrap_err()
+                } else {
+                    store
+                        .list(req_prefix)
+                        .try_collect::<Vec<_>>()
+                        .await
+                        .unwrap_err()
+                };
+                match status {
+                    http::StatusCode::FORBIDDEN => assert!(
+                        matches!(err, crate::Error::PermissionDenied { ref path, .. } if path == expected_path),
+                        "expected PermissionDenied({expected_path:?}), got {err:?}"
+                    ),
+                    http::StatusCode::NOT_FOUND => assert!(
+                        matches!(err, crate::Error::NotFound { ref path, .. } if path == expected_path),
+                        "expected NotFound({expected_path:?}), got {err:?}"
+                    ),
+                    http::StatusCode::UNAUTHORIZED => assert!(
+                        matches!(err, crate::Error::Unauthenticated { ref path, .. } if path == expected_path),
+                        "expected Unauthenticated({expected_path:?}), got {err:?}"
+                    ),
+                    http::StatusCode::INTERNAL_SERVER_ERROR => assert!(
+                        matches!(err, crate::Error::Generic { store, .. } if store == STORE),
+                        "expected Generic({STORE}), got {err:?}"
+                    ),
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        mock.shutdown().await;
+    }
+
     #[tokio::test]
     async fn gcs_test() {
         maybe_skip_integration!();
