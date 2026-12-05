@@ -283,7 +283,7 @@ fn s3_error_code(body: &str) -> Option<String> {
     loop {
         match reader.read_event().ok()? {
             Event::Decl(_) | Event::Comment(_) | Event::PI(_) => continue,
-            Event::Start(tag) | Event::Empty(tag) if tag.local_name().as_ref() == b"Error" => {
+            Event::Start(tag) | Event::Empty(tag) if tag.local_name().into_inner() == "Error" => {
                 #[derive(serde::Deserialize)]
                 struct ErrorCode {
                     #[serde(rename = "Code")]
@@ -481,7 +481,8 @@ impl RetryableRequest {
                     } else {
                         let status = r.status();
                         if ctx.exhausted()
-                            || !(status.is_server_error()
+                            || !((status.is_server_error()
+                                && status != StatusCode::NOT_IMPLEMENTED)
                                 || status == StatusCode::TOO_MANY_REQUESTS
                                 || status == StatusCode::REQUEST_TIMEOUT
                                 || (self.retry_on_conflict && status == StatusCode::CONFLICT))
@@ -638,6 +639,40 @@ mod tests {
         assert!(matches!(
             error.inner(),
             RequestError::Http(error) if error.kind() == HttpErrorKind::InvalidRequest
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_not_implemented_no_retry() {
+        #[derive(Debug)]
+        struct NotImplementedService(Arc<AtomicUsize>);
+
+        #[async_trait]
+        impl HttpService for NotImplementedService {
+            async fn call(&self, _: HttpRequest) -> Result<HttpResponse, HttpError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::builder()
+                    .status(StatusCode::NOT_IMPLEMENTED)
+                    .body("unsupported".to_string().into())
+                    .unwrap())
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = HttpClient::new(NotImplementedService(Arc::clone(&calls)));
+        let config = RetryConfig {
+            max_retries: 2,
+            ..Default::default()
+        };
+        let error = client
+            .request(Method::GET, "https://example.invalid/object")
+            .send_retry(&config)
+            .await
+            .unwrap_err();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            error.inner(),
+            RequestError::Status { status, .. } if *status == StatusCode::NOT_IMPLEMENTED
         ));
     }
 
