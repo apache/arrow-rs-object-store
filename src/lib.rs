@@ -263,6 +263,9 @@
 //!
 //! Use the [`ObjectStoreExt::put`] method to atomically write data.
 //!
+//! To upload large objects without buffering them entirely in [`PutPayload`],
+//! see [Multipart Upload](#multipart-upload) below.
+//!
 //! ```ignore-wasm32
 //! # use object_store::local::LocalFileSystem;
 //! # use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
@@ -283,7 +286,15 @@
 //! # Multipart Upload
 //!
 //! Use the [`ObjectStoreExt::put_multipart`] / [`ObjectStore::put_multipart_opts`] method to atomically write a large
-//! amount of data
+//! amount of data in multiple parts, without buffering the entire object in memory.
+//! [`WriteMultipart`] uploads fixed size parts in parallel as data is written.
+//!
+//! [`BufWriter`](buffered::BufWriter) provides an [`AsyncWrite`]
+//! interface that automatically picks between a single and multipart upload
+//! based on the amount of data written.
+//!
+//! [`AsyncWrite`]: tokio::io::AsyncWrite
+//! [`BufWriter`]: buffered::BufWriter
 //!
 //! ```ignore-wasm32
 //! # use object_store::local::LocalFileSystem;
@@ -662,7 +673,74 @@
 //! tokio Runtime for I/O requests. To replace `reqwest` entirely (rather than
 //! tweak the bundled transport) see [Disabling `reqwest`](#disabling-reqwest).
 //!
+//! For example, to add a header to every request, wrap the [`HttpClient`] created by
+//! [`ReqwestConnector`] in your own [`HttpService`] and register it with
+//! `with_http_connector`:
+//!
+//! ```ignore-wasm32
+//! # #[cfg(feature = "aws")] {
+//! use async_trait::async_trait;
+//! use http::{HeaderName, HeaderValue};
+//! use object_store::aws::AmazonS3Builder;
+//! use object_store::client::{
+//!     HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService,
+//!     ReqwestConnector,
+//! };
+//! use object_store::ClientOptions;
+//!
+//! /// Adds a header to each request before sending it with the wrapped client
+//! #[derive(Debug)]
+//! struct AddHeader {
+//!     inner: HttpClient,
+//!     name: HeaderName,
+//!     value: HeaderValue,
+//! }
+//!
+//! #[async_trait]
+//! impl HttpService for AddHeader {
+//!     async fn call(&self, mut req: HttpRequest) -> Result<HttpResponse, HttpError> {
+//!         req.headers_mut().insert(self.name.clone(), self.value.clone());
+//!         self.inner.execute(req).await
+//!     }
+//! }
+//!
+//! /// Creates [`AddHeader`] clients on top of the default `reqwest` transport
+//! #[derive(Debug)]
+//! struct AddHeaderConnector {
+//!     name: HeaderName,
+//!     value: HeaderValue,
+//! }
+//!
+//! impl HttpConnector for AddHeaderConnector {
+//!     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
+//!         Ok(HttpClient::new(AddHeader {
+//!             inner: ReqwestConnector::default().connect(options)?,
+//!             name: self.name.clone(),
+//!             value: self.value.clone(),
+//!         }))
+//!     }
+//! }
+//!
+//! let store = AmazonS3Builder::new()
+//!     .with_bucket_name("my-bucket")
+//!     .with_region("us-east-1")
+//!     .with_http_connector(AddHeaderConnector {
+//!         name: HeaderName::from_static("x-request-source"),
+//!         value: HeaderValue::from_static("my-app"),
+//!     })
+//!     .build()
+//!     .unwrap();
+//! # }
+//! ```
+//!
+//! Note that the [`HttpService`] sees each request after it has been signed, so headers
+//! added there are not covered by the request signature. Some services reject unsigned
+//! headers, for example S3 requires every `x-amz-*` header to be signed.
+//!
 //! [`HttpConnector`]: client::HttpConnector
+//! [`HttpClient`]: client::HttpClient
+//! [`HttpService`]: client::HttpService
+//! [`ReqwestConnector`]: client::ReqwestConnector
 //!
 //! # Disabling `reqwest`
 //!
@@ -716,6 +794,8 @@ pub mod memory;
 pub mod path;
 pub mod prefix;
 pub mod registry;
+#[cfg(any(feature = "aws-base", feature = "azure-base", feature = "gcp-base"))]
+pub mod retry;
 #[cfg(feature = "cloud-base")]
 pub mod signer;
 #[cfg(feature = "tokio")]
@@ -911,6 +991,9 @@ pub trait ObjectStore: std::fmt::Display + Send + Sync + Debug + 'static {
     /// The operation is guaranteed to be atomic, it will either successfully
     /// write the entirety of `payload` to `location`, or fail. No clients
     /// should be able to observe a partially written object
+    ///
+    /// To upload large objects without buffering them entirely in memory, use
+    /// the multipart API: [`ObjectStore::put_multipart_opts`]
     async fn put_opts(
         &self,
         location: &Path,
@@ -923,7 +1006,13 @@ pub trait ObjectStore: std::fmt::Display + Send + Sync + Debug + 'static {
     /// Client should prefer [`ObjectStore::put_opts`] for small payloads, as streaming uploads
     /// typically require multiple separate requests. See [`MultipartUpload`] for more information
     ///
+    /// See also [`BufWriter`](buffered::BufWriter) for an interface that
+    /// automatically picks between a single and multipart upload based on the
+    /// amount of data written.
+    ///
     /// For more advanced multipart uploads see [`MultipartStore`](multipart::MultipartStore)
+    ///
+    /// [`BufWriter`]: buffered::BufWriter
     async fn put_multipart_opts(
         &self,
         location: &Path,
@@ -1385,6 +1474,11 @@ pub trait ObjectStoreExt: ObjectStore {
     /// The operation is guaranteed to be atomic, it will either successfully
     /// write the entirety of `payload` to `location`, or fail. No clients
     /// should be able to observe a partially written object
+    ///
+    /// Note the entire `payload` is buffered in memory. To upload large objects
+    /// without buffering them entirely in memory, use the multipart API:
+    /// [`ObjectStoreExt::put_multipart`], [`WriteMultipart`], or
+    /// [`BufWriter`](buffered::BufWriter)
     fn put(&self, location: &Path, payload: PutPayload) -> impl Future<Output = Result<PutResult>>;
 
     /// Perform a multipart upload
@@ -1679,13 +1773,13 @@ impl GetOptions {
                     source: format!("{etag} does not match {m}").into(),
                 });
             }
-        } else if let Some(date) = self.if_unmodified_since {
-            if last_modified > date {
-                return Err(Error::Precondition {
-                    path: meta.location.to_string(),
-                    source: format!("{date} < {last_modified}").into(),
-                });
-            }
+        } else if let Some(date) = self.if_unmodified_since
+            && last_modified > date
+        {
+            return Err(Error::Precondition {
+                path: meta.location.to_string(),
+                source: format!("{date} < {last_modified}").into(),
+            });
         }
 
         if let Some(m) = &self.if_none_match {
@@ -1695,13 +1789,13 @@ impl GetOptions {
                     source: format!("{etag} matches {m}").into(),
                 });
             }
-        } else if let Some(date) = self.if_modified_since {
-            if last_modified <= date {
-                return Err(Error::NotModified {
-                    path: meta.location.to_string(),
-                    source: format!("{date} >= {last_modified}").into(),
-                });
-            }
+        } else if let Some(date) = self.if_modified_since
+            && last_modified <= date
+        {
+            return Err(Error::NotModified {
+                path: meta.location.to_string(),
+                source: format!("{date} >= {last_modified}").into(),
+            });
         }
         Ok(())
     }
@@ -1843,7 +1937,17 @@ impl GetResult {
                 })
                 .await
             }
-            GetResultPayload::Stream(s) => collect_bytes(s, Some(len)).await,
+            GetResultPayload::Stream(s) => {
+                let bytes = collect_bytes(s, Some(len)).await?;
+                let actual = bytes.len() as u64;
+                if actual != len {
+                    return Err(Error::Generic {
+                        store: "GetResult",
+                        source: format!("expected {len} bytes, got {actual}").into(),
+                    });
+                }
+                Ok(bytes)
+            }
         }
     }
 
@@ -1998,7 +2102,8 @@ pub struct PutMultipartOptions {
     /// Implementation-specific extensions. Intended for use by [`ObjectStore`] implementations
     /// that need to pass context-specific information (like tracing spans) via trait methods.
     ///
-    /// These extensions are ignored entirely by backends offered through this crate.
+    /// Cloud backends offered through this crate use extensions installed by methods such as
+    /// `PutMultipartOptions::with_retry_policy`. Other extensions are ignored.
     ///
     /// They are also excluded from [`PartialEq`] and [`Eq`].
     pub extensions: Extensions,
@@ -2365,6 +2470,27 @@ mod tests {
         };
     }
     pub(crate) use maybe_skip_integration;
+
+    /// Skip a test that asserts the *storage backend* rejects an invalid presigned request
+    /// (tampered signature, expired URL, unmet signed header) unless
+    /// `TEST_S3_SIGNATURE_ENFORCEMENT` is set.
+    ///
+    /// These tests require a backend that actually validates SigV4 — real S3 or MinIO. The
+    /// LocalStack emulator used by the default integration suite does not validate presigned
+    /// signatures or expiry and would return success, so they are gated separately. See
+    /// CONTRIBUTING.md for the MinIO/S3 setup.
+    macro_rules! maybe_skip_signature_enforcement {
+        () => {
+            if std::env::var("TEST_S3_SIGNATURE_ENFORCEMENT").is_err() {
+                eprintln!(
+                    "Skipping signature-enforcement test - set TEST_S3_SIGNATURE_ENFORCEMENT \
+                     and point at a backend that validates SigV4 (real S3 or MinIO)"
+                );
+                return;
+            }
+        };
+    }
+    pub(crate) use maybe_skip_signature_enforcement;
 
     /// Test that the returned stream does not borrow the lifetime of Path
     fn list_store<'a>(
