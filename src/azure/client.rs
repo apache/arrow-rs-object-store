@@ -127,9 +127,10 @@ pub(crate) enum Error {
         reason: String,
     },
 
-    #[error("Error performing list request: {}", source)]
+    #[error("Error performing list request {}: {}", path, source)]
     ListRequest {
         source: crate::client::retry::RetryError,
+        path: String,
     },
 
     #[error("Error getting list response body: {}", source)]
@@ -167,9 +168,9 @@ pub(crate) enum Error {
 impl From<Error> for crate::Error {
     fn from(err: Error) -> Self {
         match err {
-            Error::GetRequest { source, path } | Error::PutRequest { source, path } => {
-                source.error(STORE, path)
-            }
+            Error::GetRequest { source, path }
+            | Error::PutRequest { source, path }
+            | Error::ListRequest { source, path } => source.error(STORE, path),
             _ => Self::Generic {
                 store: STORE,
                 source: Box::new(err),
@@ -1291,7 +1292,10 @@ impl ListClient for Arc<AzureClient> {
             .sensitive(sensitive)
             .send()
             .await
-            .map_err(|source| Error::ListRequest { source })?;
+            .map_err(|source| Error::ListRequest {
+                source,
+                path: prefix.unwrap_or_default().to_string(),
+            })?;
 
         let (parts, body) = response.into_parts();
 
@@ -2370,5 +2374,26 @@ Time:2018-06-14T16:46:54.6040685Z</Message></Error>\r
         assert_eq!(paths[2].as_ref(), path);
         assert_eq!("404", code);
         assert_eq!("The specified blob does not exist.", reason);
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn test_list_error_status_mapping() {
+        let mock = crate::client::mock_server::MockServer::new().await;
+        let store = crate::azure::MicrosoftAzureBuilder::new()
+            .with_account("testaccount")
+            .with_container_name("testcontainer")
+            .with_allow_http(true)
+            .with_skip_signature(true)
+            .with_endpoint(mock.url().to_string())
+            .with_retry(RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+
+        crate::client::mock_server::assert_list_error_mapping(&mock, &store, STORE).await;
+        mock.shutdown().await;
     }
 }

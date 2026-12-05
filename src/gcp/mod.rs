@@ -503,6 +503,26 @@ mod test {
         mock.shutdown().await;
     }
 
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn test_list_error_status_mapping() {
+        let mock = MockServer::new().await;
+        let store = GoogleCloudStorageBuilder::new()
+            .with_bucket_name("test-bucket")
+            .with_base_url(mock.url())
+            .with_client_options(ClientOptions::new().with_allow_http(true))
+            .with_skip_signature(true)
+            .with_retry(crate::RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+
+        crate::client::mock_server::assert_list_error_mapping(&mock, &store, STORE).await;
+        mock.shutdown().await;
+    }
+
     #[tokio::test]
     async fn gcs_test() {
         maybe_skip_integration!();

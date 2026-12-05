@@ -17,6 +17,9 @@
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![deny(rustdoc::broken_intra_doc_links, rustdoc::bare_urls, rust_2018_idioms)]
+// Newer clippy versions report this lint inside the `From` impls that
+// `thiserror` generates for `#[from]` fields, which can not be fixed here
+#![allow(clippy::redundant_field_names)]
 #![warn(
     missing_copy_implementations,
     missing_debug_implementations,
