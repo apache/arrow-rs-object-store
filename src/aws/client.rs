@@ -394,10 +394,10 @@ impl Request<'_> {
             };
         }
 
-        if !has_content_type {
-            if let Some(value) = self.config.client_options.get_content_type(self.path) {
-                builder = builder.header(CONTENT_TYPE, value);
-            }
+        if !has_content_type
+            && let Some(value) = self.config.client_options.get_content_type(self.path)
+        {
+            builder = builder.header(CONTENT_TYPE, value);
         }
         Self { builder, ..self }
     }
