@@ -202,6 +202,10 @@ impl Client {
                         );
                         builder
                     }
+                    Attribute::Acl => {
+                        tracing::warn!("Acl attribute not supported on HTTP client");
+                        builder
+                    }
                     // Ignore metadata attributes
                     Attribute::Metadata(_) => builder,
                 };
