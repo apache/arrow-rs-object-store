@@ -264,8 +264,53 @@ impl Default for RetryConfig {
     }
 }
 
-fn body_contains_error(response_body: &str) -> bool {
-    response_body.contains("InternalError") || response_body.contains("SlowDown")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponseBodyError {
+    None,
+    Retryable,
+    Fatal,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct XmlError {
+    code: Option<String>,
+}
+
+fn parse_xml_error_body(response_body: &str) -> ResponseBodyError {
+    use quick_xml::Reader;
+    use quick_xml::de::DeError;
+    use quick_xml::errors::{Error as XmlErrorKind, IllFormedError};
+    use quick_xml::events::Event;
+
+    let mut reader = Reader::from_str(response_body);
+    reader.config_mut().trim_text(true);
+    let is_error_root = loop {
+        match reader.read_event() {
+            Ok(Event::Start(e) | Event::Empty(e)) => break e.local_name().as_ref() == "Error",
+            Ok(Event::Decl(_) | Event::Comment(_) | Event::PI(_)) => {}
+            _ => break false,
+        }
+    };
+    if !is_error_root {
+        return ResponseBodyError::None;
+    }
+
+    match quick_xml::de::from_str::<XmlError>(response_body) {
+        Ok(err) => match err.code.as_deref().map(str::trim) {
+            Some("InternalError" | "SlowDown" | "ServiceUnavailable" | "RequestTimeout") => {
+                ResponseBodyError::Retryable
+            }
+            _ => ResponseBodyError::Fatal,
+        },
+        Err(DeError::InvalidXml(
+            XmlErrorKind::IllFormed(
+                IllFormedError::MissingEndTag(_) | IllFormedError::UnclosedReference,
+            )
+            | XmlErrorKind::Syntax(_),
+        )) => ResponseBodyError::Retryable,
+        Err(_) => ResponseBodyError::Fatal,
+    }
 }
 
 /// Combines a [`RetryableRequest`] with a [`RetryContext`]
@@ -375,9 +420,10 @@ impl RetryableRequest {
                 Ok(r) => {
                     let status = r.status();
                     if status.is_success() {
-                        // For certain S3 requests, 200 response may contain `InternalError` or
-                        // `SlowDown` in the message. These responses should be handled similarly
-                        // to r5xx errors.
+                        // For certain S3 requests (CopyObject, UploadPartCopy,
+                        // CompleteMultipartUpload, DeleteObjects), an HTTP 200 response may
+                        // contain an XML `<Error>` body. Retry transient error codes as if they
+                        // were 5xx responses, and fail immediately on non-retryable error codes.
                         // More info here: https://repost.aws/knowledge-center/s3-resolve-200-internalerror
                         if !self.retry_error_body {
                             return Ok(r);
@@ -389,24 +435,24 @@ impl RetryableRequest {
                             Err(e) => return Err(self.err(RequestError::Http(e), ctx)),
                         };
 
-                        if !body_contains_error(&body) {
-                            // Success response and no error, clone and return response
-                            return Ok(HttpResponse::from_parts(parts, body.into()));
-                        } else {
-                            // Retry as if this was a 5xx response
-                            if ctx.exhausted() {
+                        match parse_xml_error_body(&body) {
+                            ResponseBodyError::None => {
+                                return Ok(HttpResponse::from_parts(parts, body.into()));
+                            }
+                            ResponseBodyError::Retryable if !ctx.exhausted() => {
+                                let sleep = ctx.backoff();
+                                info!(
+                                    "Encountered a response status of {} but body contains Error, backing off for {} seconds, retry {} of {}",
+                                    status,
+                                    sleep.as_secs_f32(),
+                                    ctx.retries,
+                                    ctx.max_retries,
+                                );
+                                tokio::time::sleep(sleep).await;
+                            }
+                            ResponseBodyError::Retryable | ResponseBodyError::Fatal => {
                                 return Err(self.err(RequestError::Response { body, status }, ctx));
                             }
-
-                            let sleep = ctx.backoff();
-                            info!(
-                                "Encountered a response status of {} but body contains Error, backing off for {} seconds, retry {} of {}",
-                                status,
-                                sleep.as_secs_f32(),
-                                ctx.retries,
-                                ctx.max_retries,
-                            );
-                            tokio::time::sleep(sleep).await;
                         }
                     } else if status == StatusCode::NOT_MODIFIED {
                         return Err(self.err(RequestError::Status { status, body: None }, ctx));
@@ -530,7 +576,9 @@ impl RetryExt for HttpRequestBuilder {
 mod tests {
     use crate::RetryConfig;
     use crate::client::mock_server::MockServer;
-    use crate::client::retry::{RequestError, RetryContext, RetryExt, body_contains_error};
+    use crate::client::retry::{
+        RequestError, ResponseBodyError, RetryContext, RetryExt, parse_xml_error_body,
+    };
     use crate::client::{
         HttpClient, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService,
     };
@@ -621,17 +669,48 @@ mod tests {
     }
 
     #[test]
-    fn test_body_contains_error() {
-        // Example error message provided by https://repost.aws/knowledge-center/s3-resolve-200-internalerror
-        let error_response = "AmazonS3Exception: We encountered an internal error. Please try again. (Service: Amazon S3; Status Code: 200; Error Code: InternalError; Request ID: 0EXAMPLE9AAEB265)";
-        assert!(body_contains_error(error_response));
+    fn test_parse_xml_error_body() {
+        use ResponseBodyError::{Fatal, None, Retryable};
 
-        let error_response_2 = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message><RequestId>123</RequestId><HostId>456</HostId></Error>";
-        assert!(body_contains_error(error_response_2));
+        let cases = [
+            ("<Error><Code>InternalError</Code></Error>", Retryable),
+            ("<Error><Code>SlowDown</Code></Error>", Retryable),
+            ("<Error><Code>ServiceUnavailable</Code></Error>", Retryable),
+            ("<Error><Code> RequestTimeout </Code></Error>", Retryable),
+            (
+                " \n\t <?xml version=\"1.0\"?><Error xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Code>InternalError</Code></Error>",
+                Retryable,
+            ),
+            (
+                "<s3:Error><s3:Code>InternalError</s3:Code></s3:Error>",
+                Retryable,
+            ),
+            ("<Error><Code>InternalError", Retryable),
+            ("<Error><Code>InternalError</Cod", Retryable),
+            ("<Error><Code>Slow&amp", Retryable),
+            ("<Error><Code>AccessDenied</Code></Error>", Fatal),
+            ("<Error><Message>missing code</Message></Error>", Fatal),
+            ("<Error/>", Fatal),
+            ("<Error><Code>Slow&bogus;Down</Code></Error>", Fatal),
+            (
+                "<CopyObjectResult><ETag>\"abc\"</ETag></CopyObjectResult>",
+                None,
+            ),
+            (
+                "<CompleteMultipartUploadResult><Key>logs/InternalError.parquet</Key></CompleteMultipartUploadResult>",
+                None,
+            ),
+            (
+                "<DeleteResult><Error><Code>InternalError</Code></Error></DeleteResult>",
+                None,
+            ),
+            ("garbage<Error><Code>InternalError</Code></Error>", None),
+            ("", None),
+        ];
 
-        // Example success response from https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
-        let success_response = "<CopyObjectResult><LastModified>2009-10-12T17:50:30.000Z</LastModified><ETag>\"9b2cf535f27731c974343645a3985328\"</ETag></CopyObjectResult>";
-        assert!(!body_contains_error(success_response));
+        for (body, expected) in cases {
+            assert_eq!(parse_xml_error_body(body), expected, "{body}");
+        }
     }
 
     #[cfg(feature = "reqwest")]
@@ -903,11 +982,14 @@ mod tests {
         let err = req.send().await.unwrap_err().to_string();
         assert!(!err.contains("SENSITIVE"), "{err}");
 
-        // Success response with error in body is retried
+        // Success response with retryable XML <Error> in body is retried
         mock.push(
             Response::builder()
                 .status(StatusCode::OK)
-                .body("InternalError".to_string())
+                .body(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>InternalError</Code><Message>We encountered an internal error.</Message></Error>"
+                        .to_string(),
+                )
                 .unwrap(),
         );
         let req = client
@@ -920,6 +1002,25 @@ mod tests {
         // Response with InternalError should have been retried
         let b = r.into_body().text().await.unwrap();
         assert!(!b.contains("InternalError"));
+
+        // Success response with non-retryable XML <Error> fails immediately without retrying
+        mock.push(
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"
+                        .to_string(),
+                )
+                .unwrap(),
+        );
+        let req = client
+            .request(Method::PUT, &url)
+            .retryable(&retry)
+            .idempotent(true)
+            .retry_error_body(true);
+        let err = req.send().await.unwrap_err();
+        assert_eq!(err.0.retries, 0);
+        assert!(err.to_string().contains("AccessDenied"), "{err}");
 
         // Should not retry success response with no error in body
         mock.push(
