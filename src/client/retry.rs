@@ -31,7 +31,11 @@ use tracing::info;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use web_time::{Duration, Instant};
 
-/// Retry request error
+/// A terminal HTTP request failure after the configured retry policy stops.
+///
+/// Provider operations may wrap this error in [`crate::Error`]. Callers that
+/// need the response status or body can find it by walking the error source
+/// chain and downcasting to `RetryError`.
 #[derive(Debug)]
 pub struct RetryError(Box<RetryErrorImpl>);
 
@@ -111,7 +115,7 @@ impl RetryContext {
 
 /// The reason a request failed
 #[derive(Debug, thiserror::Error)]
-pub enum RequestError {
+pub(crate) enum RequestError {
     #[error(
         "Received redirect without LOCATION, this normally indicates an incorrectly configured region"
     )]
@@ -135,11 +139,11 @@ pub enum RequestError {
 
 impl RetryError {
     /// Returns the underlying [`RequestError`]
-    pub fn inner(&self) -> &RequestError {
+    pub(crate) fn inner(&self) -> &RequestError {
         &self.0.inner
     }
 
-    /// Returns the status code associated with this error if any
+    /// Returns the HTTP status associated with the terminal response, if any.
     pub fn status(&self) -> Option<StatusCode> {
         match self.inner() {
             RequestError::Status { status, .. } | RequestError::Response { status, .. } => {
@@ -149,7 +153,10 @@ impl RetryError {
         }
     }
 
-    /// Returns the error body if any
+    /// Returns the terminal response body captured by the retry loop, if any.
+    ///
+    /// The body is provider-specific and callers are responsible for parsing
+    /// it according to the object store they configured.
     pub fn body(&self) -> Option<&str> {
         match self.inner() {
             RequestError::Status { body, .. } => body.as_deref(),
@@ -158,7 +165,7 @@ impl RetryError {
         }
     }
 
-    pub fn error(self, store: &'static str, path: String) -> crate::Error {
+    pub(crate) fn error(self, store: &'static str, path: String) -> crate::Error {
         match self.status() {
             Some(StatusCode::NOT_FOUND) => crate::Error::NotFound {
                 path,
