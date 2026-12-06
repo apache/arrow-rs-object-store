@@ -51,7 +51,6 @@ use http::header::{
     CONTENT_TYPE,
 };
 use http::{HeaderMap, HeaderName, Method};
-use itertools::Itertools;
 use md5::{Digest, Md5};
 use percent_encoding::{PercentEncode, utf8_percent_encode};
 use quick_xml::events::{self as xml_events};
@@ -178,7 +177,7 @@ struct DeletedObject {
     key: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "PascalCase", rename = "Error")]
 struct DeleteError {
     key: String,
@@ -631,8 +630,19 @@ impl S3Client {
                     Path::parse(&error.key).map_err(|err| Error::InvalidDeleteObjectsResponse {
                         source: Box::new(err),
                     })?;
-                let i = paths.iter().find_position(|&p| p == &path).unwrap().0;
-                results[i] = Err(Error::from(error).into());
+                let mut matched = false;
+                for (i, requested) in paths.iter().enumerate() {
+                    if requested == &path {
+                        results[i] = Err(Error::from(error.clone()).into());
+                        matched = true;
+                    }
+                }
+                if !matched {
+                    return Err(Error::InvalidDeleteObjectsResponse {
+                        source: format!("error for unknown key: {}", error.key).into(),
+                    }
+                    .into());
+                }
             }
         }
 
@@ -1216,6 +1226,49 @@ mod tests {
         let result = client.bulk_delete_request(vec![Path::from("test")]).await;
 
         assert!(result.is_ok());
+        mock.shutdown().await;
+    }
+
+    #[cfg(all(feature = "reqwest", any(feature = "ring", feature = "aws-lc-rs")))]
+    #[tokio::test]
+    async fn test_bulk_delete_duplicate_and_unknown_error_keys() {
+        let mock = MockServer::new().await;
+        let err_entry =
+            "<Error><Key>a</Key><Code>AccessDenied</Code><Message>Denied</Message></Error>";
+        mock.push(Response::new(format!(
+            "<DeleteResult><Deleted><Key>b</Key></Deleted>{err_entry}{err_entry}</DeleteResult>"
+        )));
+        mock.push(Response::new(
+            "<DeleteResult><Error><Key>unknown</Key><Code>AccessDenied</Code><Message>Denied</Message></Error></DeleteResult>"
+                .to_string(),
+        ));
+
+        let store = make_store(&mock, false, false);
+
+        // Duplicate failing keys mark every matching slot while preserving successes.
+        let results = store
+            .client
+            .bulk_delete_request(vec![Path::from("a"), Path::from("b"), Path::from("a")])
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[1].as_ref().unwrap(), &Path::from("b"));
+        for result in [&results[0], &results[2]] {
+            let err = result.as_ref().unwrap_err().to_string();
+            assert!(err.contains("AccessDenied") && err.contains("a"), "{err}");
+        }
+
+        // Unknown error keys return InvalidDeleteObjectsResponse instead of panicking.
+        let err = store
+            .client
+            .bulk_delete_request(vec![Path::from("a")])
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown key: unknown"),
+            "unexpected error: {err}"
+        );
+
         mock.shutdown().await;
     }
 
