@@ -467,12 +467,10 @@ async fn parse_blob_batch_delete_body(
     batch_body: Bytes,
     boundary: String,
     paths: &[Path],
-) -> Result<Vec<Result<Path>>> {
+) -> Result<Vec<Result<Path>>, Error> {
     let mut results: Vec<Result<Path>> = paths.iter().cloned().map(Ok).collect();
 
-    for field in
-        parse_multipart_body_fields(batch_body, boundary.as_bytes()).map_err(Error::from)?
-    {
+    for field in parse_multipart_body_fields(batch_body, boundary.as_bytes())? {
         let id = field
             .headers
             .get("content-id")
@@ -488,7 +486,7 @@ async fn parse_blob_batch_delete_body(
         let mut part_response = httparse::Response::new(&mut headers);
         match part_response.parse(&field.content) {
             Ok(httparse::Status::Complete(_)) => {}
-            _ => return Err(invalid_response("unable to parse response").into()),
+            _ => return Err(invalid_response("unable to parse response")),
         };
 
         match (id, part_response.code) {
@@ -516,10 +514,9 @@ async fn parse_blob_batch_delete_body(
                 return Err(Error::BulkDeleteRequestInvalidInput {
                     code: code.to_string(),
                     reason: part_response.reason.unwrap_or_default().to_string(),
-                }
-                .into());
+                });
             }
-            _ => return Err(invalid_response("missing part response status code").into()),
+            _ => return Err(invalid_response("missing part response status code")),
         }
     }
 
