@@ -34,7 +34,6 @@ all-features = true
 async-trait = "0.1.53"
 bytes = "1.0"
 chrono = { version = "0.4.34", default-features = false, features = ["clock"] }
-flate2 = { version = "1", optional = true }
 futures-core = "0.3"
 futures-util = { version = "0.3", features = ["sink"] }
 http = "1.2.0"
@@ -118,11 +117,10 @@ aws = ["aws-base", "reqwest", "reqwest/rustls", "aws-lc-rs"]
 http = ["http-base", "reqwest", "reqwest/rustls", "aws-lc-rs"]
 
 fs = ["walkdir", "tokio", "nix", "windows-sys"]
-integration = ["dep:flate2", "rand", "tokio"]
+integration = ["rand", "tokio"]
 tokio = ["dep:tokio", "dep:tracing"]
 
 [dev-dependencies] # In alphabetical order
-flate2 = "1"
 futures-executor = "0.3"
 hyper = { version = "1.2", features = ["server"] }
 hyper-util = "0.1"
