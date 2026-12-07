@@ -122,7 +122,17 @@ impl ObjectStoreScheme {
                 {
                     (Self::MicrosoftAzure, strip_bucket().unwrap_or_default())
                 } else if host.ends_with("amazonaws.com") {
-                    match host.starts_with("s3") {
+                    // Path-style URLs have `s3` as the first host label, matching
+                    // `AmazonS3Builder::parse_url`, and the bucket is the first path
+                    // segment:
+                    //   https://s3.us-east-1.amazonaws.com/bucket/path/to/key
+                    //
+                    // Virtual-hosted URLs have the bucket name as the first host label
+                    // instead, which may itself start with `s3`, and the whole path is
+                    // the key:
+                    //   https://bucket.s3.us-east-1.amazonaws.com/path/to/key
+                    //   https://s3bucket.s3.us-east-1.amazonaws.com/path/to/key
+                    match host.starts_with("s3.") {
                         true => (Self::AmazonS3, strip_bucket().unwrap_or_default()),
                         false => (Self::AmazonS3, url.path()),
                     }
@@ -401,6 +411,38 @@ mod tests {
             (
                 "https://account.blob.fabric.microsoft.com/container/path",
                 (ObjectStoreScheme::MicrosoftAzure, "path"),
+            ),
+            // Regression: bucket names starting with "s3" must not cause virtual-hosted
+            // URLs to lose the first object-key segment.
+            // Path-style URLs must still strip the bucket segment from the path.
+            (
+                "https://s3.us-east-1.amazonaws.com/s3bucket/table/file.parquet",
+                (ObjectStoreScheme::AmazonS3, "table/file.parquet"),
+            ),
+            // Virtual-hosted URLs must retain every object-key segment.
+            (
+                "https://s3bucket.s3.us-east-1.amazonaws.com/table/file.parquet",
+                (ObjectStoreScheme::AmazonS3, "table/file.parquet"),
+            ),
+            (
+                "https://s3bucket.s3.amazonaws.com/table/file.parquet",
+                (ObjectStoreScheme::AmazonS3, "table/file.parquet"),
+            ),
+            (
+                "https://s3-bucket.s3.us-east-1.amazonaws.com/table/file.parquet",
+                (ObjectStoreScheme::AmazonS3, "table/file.parquet"),
+            ),
+            (
+                "https://s3-bucket.s3.amazonaws.com/table/file.parquet",
+                (ObjectStoreScheme::AmazonS3, "table/file.parquet"),
+            ),
+            (
+                "https://s3bucket.s3.dualstack.us-east-1.amazonaws.com/table/file.parquet",
+                (ObjectStoreScheme::AmazonS3, "table/file.parquet"),
+            ),
+            (
+                "https://s3bucket.s3.us-east-1.amazonaws.com/file.parquet",
+                (ObjectStoreScheme::AmazonS3, "file.parquet"),
             ),
         ];
 

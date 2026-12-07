@@ -94,9 +94,10 @@ pub(crate) enum Error {
         source: Box<dyn std::error::Error + Send + Sync + 'static>,
     },
 
-    #[error("Error performing list request: {}", source)]
+    #[error("Error performing list request: {}: {}", path, source)]
     ListRequest {
         source: crate::client::retry::RetryError,
+        path: String,
     },
 
     #[error("Error getting list response body: {}", source)]
@@ -129,7 +130,8 @@ pub(crate) enum Error {
 impl From<Error> for crate::Error {
     fn from(err: Error) -> Self {
         match err {
-            Error::CompleteMultipartRequest { source, path } => source.error(STORE, path),
+            Error::CompleteMultipartRequest { source, path }
+            | Error::ListRequest { source, path } => source.error(STORE, path),
             Error::DeleteObjectsRequest { source, paths } => source.error(STORE, paths.join(",")),
             _ => Self::Generic {
                 store: STORE,
@@ -392,10 +394,10 @@ impl Request<'_> {
             };
         }
 
-        if !has_content_type {
-            if let Some(value) = self.config.client_options.get_content_type(self.path) {
-                builder = builder.header(CONTENT_TYPE, value);
-            }
+        if !has_content_type
+            && let Some(value) = self.config.client_options.get_content_type(self.path)
+        {
+            builder = builder.header(CONTENT_TYPE, value);
         }
         Self { builder, ..self }
     }
@@ -922,6 +924,7 @@ impl GetClient for S3Client {
     const HEADER_CONFIG: HeaderConfig = HeaderConfig {
         etag_required: false,
         last_modified_required: false,
+        stored_size_header: None,
         version_header: Some(VERSION_HEADER),
         user_defined_metadata_prefix: Some(USER_DEFINED_METADATA_HEADER_PREFIX),
     };
@@ -1012,15 +1015,21 @@ impl ListClient for Arc<S3Client> {
             query.push(("max-keys", max_keys_str.as_ref()))
         }
 
-        let response = self
-            .client
-            .request(Method::GET, &url)
+        let mut builder = self.client.request(Method::GET, &url);
+        if let Some(headers) = self.config.client_options.get_default_headers() {
+            builder = builder.headers(headers.clone());
+        }
+
+        let response = builder
             .extensions(opts.extensions)
             .query(&query)
             .with_aws_sigv4(authorizer, None)?
             .send_retry(&self.config.retry_config)
             .await
-            .map_err(|source| Error::ListRequest { source })?;
+            .map_err(|source| Error::ListRequest {
+                source,
+                path: prefix.unwrap_or_default().to_string(),
+            })?;
 
         let (parts, body) = response.into_parts();
 
@@ -1392,6 +1401,34 @@ mod tests {
 
     #[cfg(feature = "reqwest")]
     #[tokio::test]
+    async fn test_default_headers_signed_list_request() {
+        let mock = MockServer::new().await;
+        mock.push_fn(|req| {
+            assert_default_headers_signed(&req);
+            Response::builder()
+                .status(200)
+                .body(
+                    "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                        .to_string(),
+                )
+                .unwrap()
+        });
+
+        let config = default_headers_config(&mock);
+        let client = Arc::new(S3Client::new(
+            config,
+            HttpClient::new(reqwest::Client::new()),
+        ));
+        let result = client
+            .list_request(Some("prefix"), PaginatedListOptions::default())
+            .await;
+
+        assert!(result.is_ok());
+        mock.shutdown().await;
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
     async fn test_default_headers_signed_complete_multipart() {
         let mock = MockServer::new().await;
         mock.push_fn(|req| {
@@ -1419,6 +1456,27 @@ mod tests {
             )
             .await
             .unwrap();
+        mock.shutdown().await;
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn test_list_error_status_mapping() {
+        let mock = MockServer::new().await;
+        let store = AmazonS3Builder::new()
+            .with_endpoint(mock.url())
+            .with_bucket_name("test-bucket")
+            .with_region("us-east-1")
+            .with_allow_http(true)
+            .with_skip_signature(true)
+            .with_retry(RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+
+        crate::client::mock_server::assert_list_error_mapping(&mock, &store, STORE).await;
         mock.shutdown().await;
     }
 }
