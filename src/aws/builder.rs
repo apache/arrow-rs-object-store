@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::aws::checksum::{MD5_AVAILABLE, md5_base64};
 use crate::aws::client::{S3Client, S3Config};
 use crate::aws::credential::{
     EKSPodCredentialProvider, InstanceCredentialProvider, SessionProvider, TaskCredentialProvider,
@@ -31,7 +32,6 @@ use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use http::header::{HeaderMap, HeaderValue, IF_MATCH, IF_NONE_MATCH};
 use itertools::Itertools;
-use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -147,6 +147,8 @@ pub struct AmazonS3Builder {
     imdsv1_fallback: ConfigValue<bool>,
     /// When set to true, virtual hosted style request has to be used
     virtual_hosted_style_request: ConfigValue<bool>,
+    /// When set to true, dual-stack endpoints are used
+    use_dualstack_endpoint: ConfigValue<bool>,
     /// When set to true, S3 express is used
     s3_express: ConfigValue<bool>,
     /// When set to true, unsigned payload option has to be used
@@ -306,6 +308,15 @@ pub enum AmazonS3ConfigKey {
     /// - `virtual_hosted_style_request`
     VirtualHostedStyleRequest,
 
+    /// Use dual-stack endpoints
+    ///
+    /// See [`AmazonS3Builder::with_use_dualstack_endpoint`] for details.
+    ///
+    /// Supported keys:
+    /// - `aws_use_dualstack_endpoint`
+    /// - `use_dualstack_endpoint`
+    UseDualstackEndpoint,
+
     /// Avoid computing payload checksum when calculating signature.
     ///
     /// See [`AmazonS3Builder::with_unsigned_payload`] for details.
@@ -440,6 +451,7 @@ pub enum AmazonS3ConfigKey {
     /// single-object `DELETE /key` requests instead of the bulk `DeleteObjects`
     /// API (`POST /?delete`). Use this for S3-compatible providers that do not
     /// implement `DeleteObjects` (e.g. Alibaba Cloud OSS).
+    /// Without MD5 support, single-object delete is always used.
     ///
     /// Supported keys:
     /// - `aws_disable_bulk_delete`
@@ -479,6 +491,7 @@ impl AsRef<str> for AmazonS3ConfigKey {
             Self::Token => "aws_session_token",
             Self::ImdsV1Fallback => "aws_imdsv1_fallback",
             Self::VirtualHostedStyleRequest => "aws_virtual_hosted_style_request",
+            Self::UseDualstackEndpoint => "aws_use_dualstack_endpoint",
             Self::S3Express => "aws_s3_express",
             Self::DefaultRegion => "aws_default_region",
             Self::MetadataEndpoint => "aws_metadata_endpoint",
@@ -518,6 +531,9 @@ impl FromStr for AmazonS3ConfigKey {
             "aws_session_token" | "aws_token" | "session_token" | "token" => Ok(Self::Token),
             "aws_virtual_hosted_style_request" | "virtual_hosted_style_request" => {
                 Ok(Self::VirtualHostedStyleRequest)
+            }
+            "aws_use_dualstack_endpoint" | "use_dualstack_endpoint" => {
+                Ok(Self::UseDualstackEndpoint)
             }
             "aws_s3_express" | "s3_express" => Ok(Self::S3Express),
             "aws_imdsv1_fallback" | "imdsv1_fallback" => Ok(Self::ImdsV1Fallback),
@@ -593,6 +609,7 @@ impl AmazonS3Builder {
     /// * `AWS_CONTAINER_CREDENTIALS_FULL_URI` -> <https://docs.aws.amazon.com/sdkref/latest/guide/feature-container-credentials.html>
     /// * `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` -> <https://docs.aws.amazon.com/sdkref/latest/guide/feature-container-credentials.html>
     /// * `AWS_ALLOW_HTTP` -> set to "true" to permit HTTP connections without TLS
+    /// * `AWS_USE_DUALSTACK_ENDPOINT` -> set to "true" to use dual-stack endpoints
     /// * `AWS_REQUEST_PAYER` -> set to "requester" or "true" to permit operations on requester-pays buckets.
     ///
     /// # Example
@@ -658,6 +675,7 @@ impl AmazonS3Builder {
             AmazonS3ConfigKey::VirtualHostedStyleRequest => {
                 self.virtual_hosted_style_request.parse(value)
             }
+            AmazonS3ConfigKey::UseDualstackEndpoint => self.use_dualstack_endpoint.parse(value),
             AmazonS3ConfigKey::S3Express => self.s3_express.parse(value),
             AmazonS3ConfigKey::DefaultRegion => {
                 self.region = self.region.or_else(|| Some(value.into()))
@@ -740,6 +758,9 @@ impl AmazonS3Builder {
             AmazonS3ConfigKey::ImdsV1Fallback => Some(self.imdsv1_fallback.to_string()),
             AmazonS3ConfigKey::VirtualHostedStyleRequest => {
                 Some(self.virtual_hosted_style_request.to_string())
+            }
+            AmazonS3ConfigKey::UseDualstackEndpoint => {
+                Some(self.use_dualstack_endpoint.to_string())
             }
             AmazonS3ConfigKey::S3Express => Some(self.s3_express.to_string()),
             AmazonS3ConfigKey::MetadataEndpoint => self.metadata_endpoint.clone(),
@@ -972,6 +993,18 @@ impl AmazonS3Builder {
         self
     }
 
+    /// Configure whether to use dual-stack endpoints
+    ///
+    /// See <https://docs.aws.amazon.com/sdkref/latest/guide/feature-endpoints.html>.
+    ///
+    /// Defaults to `false`. If enabled for a service or region without a dual-stack endpoint,
+    /// requests may fail. This option only affects endpoints generated by the builder; explicitly
+    /// configured endpoints are left unchanged.
+    pub fn with_use_dualstack_endpoint(mut self, use_dualstack_endpoint: bool) -> Self {
+        self.use_dualstack_endpoint = use_dualstack_endpoint.into();
+        self
+    }
+
     /// Configure this as an S3 Express One Zone Bucket
     pub fn with_s3_express(mut self, s3_express: bool) -> Self {
         self.s3_express = s3_express.into();
@@ -1092,6 +1125,7 @@ impl AmazonS3Builder {
     /// `true` restores the single-object delete behaviour that works against
     /// every S3-compatible provider, at the cost of throughput when deleting
     /// many objects via [`delete_stream`](crate::ObjectStore::delete_stream).
+    /// Single-object delete is always used without MD5 support.
     pub fn with_disable_bulk_delete(mut self, disable: bool) -> Self {
         self.disable_bulk_delete = disable.into();
         self
@@ -1117,6 +1151,8 @@ impl AmazonS3Builder {
 
     /// Use SSE-C for server side encryption.
     /// Must pass the *base64-encoded* 256-bit customer encryption key.
+    /// [`Self::build`] returns an error without MD5 support. The `aws-base` and
+    /// `aws` features enable MD5 support.
     pub fn with_ssec_encryption(mut self, customer_key_base64: impl Into<String>) -> Self {
         self.encryption_type = Some(ConfigValue::Parsed(S3EncryptionType::SseC));
         self.encryption_customer_key_base64 = customer_key_base64.into().into();
@@ -1255,6 +1291,7 @@ impl AmazonS3Builder {
             )) as _
         };
 
+        let use_dualstack_endpoint = self.use_dualstack_endpoint.get()?;
         let (session_provider, zonal_endpoint) = match self.s3_express.get()? {
             true => {
                 let zone = parse_bucket_az(&bucket).ok_or_else(|| {
@@ -1263,7 +1300,7 @@ impl AmazonS3Builder {
                 })?;
 
                 // https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-express-Regions-and-Zones.html
-                let endpoint = format!("https://{bucket}.s3express-{zone}.{region}.amazonaws.com");
+                let endpoint = s3_express_endpoint(&bucket, zone, &region, use_dualstack_endpoint);
 
                 // Object preconditions apply to the operation using the
                 // credentials, never to CreateSession itself.
@@ -1298,12 +1335,23 @@ impl AmazonS3Builder {
         // If `endpoint` is provided it's assumed to be consistent with `virtual_hosted_style_request` or `s3_express`.
         // For example, if `virtual_hosted_style_request` is true then `endpoint` should have bucket name included.
         let virtual_hosted = self.virtual_hosted_style_request.get()?;
+        let dualstack = if use_dualstack_endpoint {
+            ".dualstack"
+        } else {
+            ""
+        };
+        // AWS supports path-style and virtual-hosted-style endpoint formats:
+        // https://docs.aws.amazon.com/AmazonS3/latest/userguide/VirtualHosting.html
         let bucket_endpoint = match (&endpoint, zonal_endpoint, virtual_hosted) {
             (Some(endpoint), _, true) => endpoint.clone(),
             (Some(endpoint), _, false) => format!("{}/{}", endpoint.trim_end_matches("/"), bucket),
             (None, Some(endpoint), _) => endpoint,
-            (None, None, true) => format!("https://{bucket}.s3.{region}.amazonaws.com"),
-            (None, None, false) => format!("https://s3.{region}.amazonaws.com/{bucket}"),
+            (None, None, true) => {
+                format!("https://{bucket}.s3{dualstack}.{region}.amazonaws.com")
+            }
+            (None, None, false) => {
+                format!("https://s3{dualstack}.{region}.amazonaws.com/{bucket}")
+            }
         };
 
         let encryption_headers = if let Some(encryption_type) = self.encryption_type {
@@ -1354,6 +1402,20 @@ fn parse_bucket_az(bucket: &str) -> Option<&str> {
         .strip_suffix("--x-s3")
         .or_else(|| bucket.strip_suffix("--xa-s3"))?;
     Some(base.rsplit_once("--")?.1)
+}
+
+fn s3_express_endpoint(
+    bucket: &str,
+    zone: &str,
+    region: &str,
+    use_dualstack_endpoint: bool,
+) -> String {
+    let dualstack = if use_dualstack_endpoint {
+        ".dualstack"
+    } else {
+        ""
+    };
+    format!("https://{bucket}.s3express-{zone}{dualstack}.{region}.amazonaws.com")
 }
 
 /// Captures `AWS_REQUEST_PAYER`.
@@ -1531,6 +1593,13 @@ impl S3EncryptionHeaders {
                 }
             }
             S3EncryptionType::SseC => {
+                if !MD5_AVAILABLE {
+                    return Err(crate::Error::NotSupported {
+                        source: "SSE-C requires MD5 support, which the aws-base feature enables"
+                            .into(),
+                    });
+                }
+
                 headers.insert(
                     "x-amz-server-side-encryption-customer-algorithm",
                     HeaderValue::from_static("AES256"),
@@ -1552,9 +1621,7 @@ impl S3EncryptionHeaders {
                             source: Box::new(err),
                         }
                     })?;
-                    let mut hasher = Md5::new();
-                    hasher.update(decoded_key);
-                    let md5 = BASE64_STANDARD.encode(hasher.finalize());
+                    let md5 = md5_base64(&decoded_key)?;
                     let mut md5_header_value: HeaderValue =
                         md5.try_into()
                             .map_err(|err| Error::InvalidEncryptionHeader {
@@ -1593,6 +1660,21 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    #[cfg(all(feature = "reqwest", not(feature = "md-5")))]
+    #[test]
+    fn s3_ssec_requires_md5() {
+        let err = AmazonS3Builder::new()
+            .with_bucket_name("bucket")
+            .with_ssec_encryption("customer-key")
+            .build()
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::Error::NotSupported { source }
+                if source.to_string() == "SSE-C requires MD5 support, which the aws-base feature enables"
+        ));
+    }
+
     #[test]
     fn s3_test_config_from_map() {
         let aws_access_key_id = "object_store:fake_access_key_id".to_string();
@@ -1606,6 +1688,7 @@ mod tests {
             ("aws_default_region", aws_default_region.clone()),
             ("aws_endpoint", aws_endpoint.clone()),
             ("aws_session_token", aws_session_token.clone()),
+            ("aws_use_dualstack_endpoint", "true".to_string()),
             ("aws_unsigned_payload", "true".to_string()),
             ("aws_checksum_algorithm", "sha256".to_string()),
         ]);
@@ -1622,6 +1705,7 @@ mod tests {
         assert_eq!(builder.region.unwrap(), aws_default_region);
         assert_eq!(builder.endpoint.unwrap(), aws_endpoint);
         assert_eq!(builder.token.unwrap(), aws_session_token);
+        assert!(builder.use_dualstack_endpoint.get().unwrap());
         assert_eq!(
             builder.checksum_algorithm.unwrap().get().unwrap(),
             Checksum::SHA256
@@ -1675,6 +1759,7 @@ mod tests {
             .with_config(AmazonS3ConfigKey::DefaultRegion, &aws_default_region)
             .with_config(AmazonS3ConfigKey::Endpoint, &aws_endpoint)
             .with_config(AmazonS3ConfigKey::Token, &aws_session_token)
+            .with_config(AmazonS3ConfigKey::UseDualstackEndpoint, "true")
             .with_config(AmazonS3ConfigKey::UnsignedPayload, "true")
             .with_config("aws_server_side_encryption".parse().unwrap(), "AES256")
             .with_config("aws_sse_kms_key_id".parse().unwrap(), "some_key_id")
@@ -1711,6 +1796,12 @@ mod tests {
         assert_eq!(
             builder.get_config_value(&AmazonS3ConfigKey::Token).unwrap(),
             aws_session_token
+        );
+        assert_eq!(
+            builder
+                .get_config_value(&AmazonS3ConfigKey::UseDualstackEndpoint)
+                .unwrap(),
+            "true"
         );
         assert_eq!(
             builder
@@ -2023,6 +2114,97 @@ mod tests {
 
         for (bucket, expected) in cases {
             assert_eq!(parse_bucket_az(bucket), expected)
+        }
+    }
+
+    #[test]
+    fn test_s3_express_endpoint() {
+        assert_eq!(
+            s3_express_endpoint(
+                "bucket-base-name--use1-atl2-az1--x-s3",
+                "use1-atl2-az1",
+                "us-east-1",
+                false
+            ),
+            "https://bucket-base-name--use1-atl2-az1--x-s3.s3express-use1-atl2-az1.us-east-1.amazonaws.com"
+        );
+        assert_eq!(
+            s3_express_endpoint(
+                "bucket-base-name--use1-az4--xa-s3",
+                "use1-az4",
+                "us-east-1",
+                true
+            ),
+            "https://bucket-base-name--use1-az4--xa-s3.s3express-use1-az4.dualstack.us-east-1.amazonaws.com"
+        );
+
+        assert_eq!(
+            "use_dualstack_endpoint"
+                .parse::<AmazonS3ConfigKey>()
+                .unwrap(),
+            AmazonS3ConfigKey::UseDualstackEndpoint
+        );
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[test]
+    fn test_generated_s3_endpoints() {
+        let cases = [
+            (
+                AmazonS3Builder::new().with_bucket_name("bucket"),
+                "https://s3.us-east-1.amazonaws.com/bucket",
+            ),
+            (
+                AmazonS3Builder::new()
+                    .with_bucket_name("bucket")
+                    .with_use_dualstack_endpoint(true),
+                "https://s3.dualstack.us-east-1.amazonaws.com/bucket",
+            ),
+            (
+                AmazonS3Builder::new()
+                    .with_bucket_name("bucket")
+                    .with_virtual_hosted_style_request(true),
+                "https://bucket.s3.us-east-1.amazonaws.com",
+            ),
+            (
+                AmazonS3Builder::new()
+                    .with_bucket_name("bucket")
+                    .with_virtual_hosted_style_request(true)
+                    .with_use_dualstack_endpoint(true),
+                "https://bucket.s3.dualstack.us-east-1.amazonaws.com",
+            ),
+            (
+                AmazonS3Builder::new()
+                    .with_bucket_name("bucket-base-name--use1-atl2-az1--x-s3")
+                    .with_s3_express(true),
+                "https://bucket-base-name--use1-atl2-az1--x-s3.s3express-use1-atl2-az1.us-east-1.amazonaws.com",
+            ),
+            (
+                AmazonS3Builder::new()
+                    .with_bucket_name("bucket-base-name--use1-az4--xa-s3")
+                    .with_s3_express(true)
+                    .with_use_dualstack_endpoint(true),
+                "https://bucket-base-name--use1-az4--xa-s3.s3express-use1-az4.dualstack.us-east-1.amazonaws.com",
+            ),
+            (
+                AmazonS3Builder::new()
+                    .with_bucket_name("bucket")
+                    .with_endpoint("http://generic-endpoint")
+                    .with_use_dualstack_endpoint(true),
+                "http://generic-endpoint/bucket",
+            ),
+            (
+                AmazonS3Builder::new()
+                    .with_bucket_name("bucket")
+                    .with_config(AmazonS3ConfigKey::S3Endpoint, "http://s3-specific-endpoint")
+                    .with_use_dualstack_endpoint(true),
+                "http://s3-specific-endpoint/bucket",
+            ),
+        ];
+
+        for (builder, expected) in cases {
+            let s3 = builder.build().unwrap();
+            assert_eq!(s3.client.config.bucket_endpoint, expected);
         }
     }
 

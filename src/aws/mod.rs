@@ -17,8 +17,8 @@
 
 //! An object store implementation for S3
 //!
-//! See the [Feature Flags](crate#feature-flags) section for the difference
-//! between the `aws` and `aws-base` features.
+//! See [Feature Flags](crate#feature-flags) for the `aws`, `aws-base`, and
+//! `aws-core` features.
 //!
 //! ## Multipart uploads
 //!
@@ -39,6 +39,7 @@ use http::{Method, StatusCode};
 use std::{sync::Arc, time::Duration};
 use url::Url;
 
+use crate::aws::checksum::MD5_AVAILABLE;
 use crate::aws::client::{CompleteMultipartMode, PutPartPayload, RequestError, S3Client};
 use crate::client::CredentialProvider;
 use crate::client::get::GetClientExt;
@@ -350,40 +351,39 @@ impl ObjectStore for AmazonS3 {
     ) -> BoxStream<'static, Result<Path>> {
         let client = Arc::clone(&self.client);
 
-        // Some S3-compatible providers do not implement
-        // the bulk `DeleteObjects` API (`POST /?delete`). When bulk delete is
-        // disabled, fall back to parallel single-object `DELETE /key` requests,
-        // which are part of the core S3 API supported by every provider.
-        if client.config.disable_bulk_delete {
+        if MD5_AVAILABLE && !client.config.disable_bulk_delete {
             return locations
-                .map(move |location| {
+                .try_chunks(1_000)
+                .map(move |locations| {
                     let client = Arc::clone(&client);
                     async move {
-                        let location = location?;
-                        client.delete_request(&location).await?;
-                        Ok(location)
+                        // Early return the error. We ignore the paths that have already been
+                        // collected into the chunk.
+                        let locations = locations.map_err(|e| e.1)?;
+                        client
+                            .bulk_delete_request(locations)
+                            .await
+                            .map(futures_util::stream::iter)
                     }
                 })
                 .buffered(20)
+                .try_flatten()
                 .boxed();
         }
 
+        // Some S3-compatible providers do not implement `DeleteObjects`.
+        // Without MD5, S3's bulk delete protocol cannot be used either.
+        // Fall back to parallel single-object DELETE requests in both cases.
         locations
-            .try_chunks(1_000)
-            .map(move |locations| {
+            .map(move |location| {
                 let client = Arc::clone(&client);
                 async move {
-                    // Early return the error. We ignore the paths that have already been
-                    // collected into the chunk.
-                    let locations = locations.map_err(|e| e.1)?;
-                    client
-                        .bulk_delete_request(locations)
-                        .await
-                        .map(futures_util::stream::iter)
+                    let location = location?;
+                    client.delete_request(&location).await?;
+                    Ok(location)
                 }
             })
             .buffered(20)
-            .try_flatten()
             .boxed()
     }
 
@@ -504,7 +504,7 @@ impl ObjectStore for AmazonS3 {
                         })
                     }
                     Err(RequestError::Retry { source, path })
-                        if source.status() == Some(status) =>
+                        if source.s3_status() == Some(status) =>
                     {
                         Err(Error::AlreadyExists {
                             source: Box::new(source),
@@ -745,6 +745,7 @@ impl MultipartStore for AmazonS3 {
         self.client
             .request(Method::DELETE, path)
             .query(&[("uploadId", id)])
+            .idempotent(true)
             .send()
             .await?;
         Ok(())
@@ -775,7 +776,9 @@ mod tests {
     use crate::client::retry::RetryContext;
     use crate::integration::*;
     use crate::tests::*;
+    #[cfg(feature = "md-5")]
     use base64::Engine;
+    #[cfg(feature = "md-5")]
     use base64::prelude::BASE64_STANDARD;
     use http::HeaderMap;
     use http::HeaderValue;
@@ -854,10 +857,16 @@ mod tests {
             let result = store.copy_if_not_exists(&source, &target).await;
             match kind {
                 "ok" => assert!(result.is_ok(), "{result:?}"),
-                "exists" => assert!(
-                    matches!(result, Err(Error::AlreadyExists { path, .. }) if path == "target"),
-                    "status {status}"
-                ),
+                "exists" => {
+                    let Error::AlreadyExists { path, source } = result.unwrap_err() else {
+                        panic!("expected an existing destination for HTTP {status}");
+                    };
+                    assert_eq!(path, "target");
+                    assert_eq!(
+                        source.downcast_ref::<crate::RetryError>().unwrap().status(),
+                        Some(StatusCode::from_u16(status).unwrap()),
+                    );
+                }
                 "denied" => assert!(
                     matches!(result, Err(Error::PermissionDenied { .. })),
                     "{result:?}"
@@ -886,6 +895,91 @@ mod tests {
             custom.copy_if_not_exists(&source, &target).await,
             Err(Error::AlreadyExists { path, .. }) if path == "target"
         ));
+        mock.shutdown().await;
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn multipart_copy_create_classifies_s3_response_errors() {
+        let mock = MockServer::new().await;
+        let store = AmazonS3Builder::new()
+            .with_bucket_name("test")
+            .with_endpoint(mock.url())
+            .with_allow_http(true)
+            .with_skip_signature(true)
+            .with_copy_if_not_exists(S3CopyIfNotExists::Multipart)
+            .with_retry(crate::RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+
+        let source = Path::from("source");
+        let target = Path::from("target");
+        for (part_error, status, code) in [
+            (true, StatusCode::NOT_FOUND, "NoSuchUpload"),
+            (true, StatusCode::NOT_FOUND, "NoSuchKey"),
+            (false, StatusCode::CONFLICT, "ConditionalRequestConflict"),
+            (false, StatusCode::OK, "PreconditionFailed"),
+        ] {
+            mock.push_fn(|request| {
+                assert_eq!(request.method(), Method::POST);
+                assert_eq!(request.uri().query(), Some("uploads="));
+                Response::new(
+                    "<InitiateMultipartUploadResult><UploadId>upload</UploadId></InitiateMultipartUploadResult>"
+                        .to_owned(),
+                )
+            });
+            if !part_error {
+                mock.push_fn(|request| {
+                    assert_eq!(request.method(), Method::PUT);
+                    assert_eq!(request.headers()["x-amz-copy-source"], "test/source");
+                    Response::new("<CopyPartResult><ETag>part</ETag></CopyPartResult>".to_owned())
+                });
+            }
+            mock.push_fn(move |request| {
+                if part_error {
+                    assert_eq!(request.method(), Method::PUT);
+                    assert_eq!(request.headers()["x-amz-copy-source"], "test/source");
+                } else {
+                    assert_eq!(request.method(), Method::POST);
+                    assert_eq!(request.headers()[IF_NONE_MATCH], "*");
+                }
+                Response::builder()
+                    .status(status)
+                    .body(format!("<Error><Code>{code}</Code></Error>"))
+                    .unwrap()
+            });
+            mock.push_fn(|request| {
+                assert_eq!(request.method(), Method::DELETE);
+                assert_eq!(request.uri().query(), Some("uploadId=upload"));
+                Response::builder()
+                    .status(StatusCode::NO_CONTENT)
+                    .body(String::new())
+                    .unwrap()
+            });
+
+            let error = store
+                .copy_if_not_exists(&source, &target)
+                .await
+                .unwrap_err();
+            match (code, error) {
+                ("NoSuchKey", Error::NotFound { source, .. })
+                | ("NoSuchUpload" | "ConditionalRequestConflict", Error::Generic { source, .. }) => {
+                    let retry = source.downcast_ref::<crate::RetryError>().unwrap();
+                    assert_eq!(retry.status(), Some(status));
+                    assert_eq!(
+                        retry.body(),
+                        Some(format!("<Error><Code>{code}</Code></Error>").as_str()),
+                    );
+                }
+                ("PreconditionFailed", Error::AlreadyExists { path, .. }) => {
+                    assert_eq!(path, "target");
+                }
+                (_, error) => panic!("unexpected error for {code}: {error:?}"),
+            }
+        }
         mock.shutdown().await;
     }
 
@@ -1049,6 +1143,44 @@ mod tests {
         async fn retry(&self, _: crate::retry::RetryContext) -> bool {
             self.0.fetch_add(1, Ordering::SeqCst) == 0
         }
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn abort_multipart_is_retried_after_timeout() {
+        let mock = MockServer::new().await;
+        let store = AmazonS3Builder::new()
+            .with_bucket_name("bucket")
+            .with_region("us-east-1")
+            .with_endpoint(mock.url())
+            .with_skip_signature(true)
+            .with_client_options(
+                ClientOptions::new()
+                    .with_allow_http(true)
+                    .with_timeout(Duration::from_millis(100)),
+            )
+            .with_retry(crate::RetryConfig {
+                max_retries: 1,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+
+        mock.push_async_fn(|_| std::future::pending());
+        mock.push_fn(|req| {
+            assert_eq!(req.method(), Method::DELETE);
+            assert_eq!(req.uri().query(), Some("uploadId=upload-1"));
+            Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .body(String::new())
+                .unwrap()
+        });
+
+        store
+            .abort_multipart(&Path::from("file"), &"upload-1".to_string())
+            .await
+            .unwrap();
+        mock.shutdown().await;
     }
 
     #[cfg(feature = "reqwest")]
@@ -1975,6 +2107,7 @@ mod tests {
     }
 
     /// See CONTRIBUTING.md for the MinIO setup for this test.
+    #[cfg(all(feature = "md-5", feature = "reqwest"))]
     #[tokio::test]
     async fn test_s3_ssec_encryption_with_minio() {
         if std::env::var("TEST_S3_SSEC_ENCRYPTION").is_err() {

@@ -65,7 +65,33 @@ impl HttpConnector for NoNetwork {
 mod requests {
     use super::*;
     use futures_util::TryStreamExt;
-    use object_store::{Attribute, Attributes, ObjectStore, ObjectStoreExt, PutOptions};
+    use object_store::{
+        Attribute, Attributes, ObjectStore, ObjectStoreExt, PutOptions, RetryConfig, RetryError,
+    };
+
+    #[derive(Debug, Clone)]
+    struct FixedResponse {
+        calls: Arc<AtomicUsize>,
+        status: http::StatusCode,
+        body: &'static str,
+    }
+
+    #[async_trait]
+    impl HttpService for FixedResponse {
+        async fn call(&self, _: HttpRequest) -> Result<HttpResponse, HttpError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(http::Response::builder()
+                .status(self.status)
+                .body(self.body.to_string().into())
+                .unwrap())
+        }
+    }
+
+    impl HttpConnector for FixedResponse {
+        fn connect(&self, _: &ClientOptions) -> object_store::Result<HttpClient> {
+            Ok(HttpClient::new(self.clone()))
+        }
+    }
 
     fn build_store(
         provider: &str,
@@ -220,6 +246,41 @@ mod requests {
                 check_request(provider, "http://bucket.example.invalid", true, "bad_token").await;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_retry_error_exposes_terminal_response() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let body = "<Error><Code>SlowDown</Code></Error>";
+        let store = object_store::aws::AmazonS3Builder::new()
+            .with_bucket_name("bucket")
+            .with_region("us-east-1")
+            .with_endpoint("http://bucket.example.invalid")
+            .with_allow_http(true)
+            .with_skip_signature(true)
+            .with_retry(RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
+            .with_http_connector(FixedResponse {
+                calls: Arc::clone(&calls),
+                status: http::StatusCode::SERVICE_UNAVAILABLE,
+                body,
+            })
+            .build()
+            .unwrap();
+
+        let error = store.list(None).try_collect::<Vec<_>>().await.unwrap_err();
+        let retry_error =
+            find_error::<RetryError>(&error).expect("RetryError missing from error chain");
+
+        assert_eq!(
+            retry_error.status(),
+            Some(http::StatusCode::SERVICE_UNAVAILABLE),
+            "{error:?}"
+        );
+        assert_eq!(retry_error.body(), Some(body), "{error:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{error:?}");
     }
 }
 

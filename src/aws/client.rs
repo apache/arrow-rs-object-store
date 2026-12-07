@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::aws::builder::S3EncryptionHeaders;
-use crate::aws::checksum::Checksum;
+use crate::aws::checksum::{Checksum, md5_base64};
 use crate::aws::credential::{AwsCredential, CredentialExt};
 use crate::aws::{
     AwsAuthorizer, AwsCredentialProvider, COPY_SOURCE_HEADER, S3ConditionalPut, S3CopyIfNotExists,
@@ -52,7 +52,6 @@ use http::header::{
 };
 use http::{HeaderMap, HeaderName, Method, StatusCode};
 use itertools::Itertools;
-use md5::{Digest, Md5};
 use percent_encoding::{PercentEncode, utf8_percent_encode};
 use quick_xml::events::{self as xml_events};
 use serde::{Deserialize, Serialize};
@@ -133,20 +132,22 @@ impl From<Error> for crate::Error {
         match err {
             Error::CompleteMultipartRequest {
                 source,
-                create_only: true,
-                ..
-            } if matches!(
-                source.status(),
-                Some(StatusCode::CONFLICT | StatusCode::NOT_FOUND)
-            ) =>
-            {
-                Self::Generic {
-                    store: STORE,
+                path,
+                create_only,
+            } => match source.s3_status() {
+                Some(StatusCode::PRECONDITION_FAILED) => Self::Precondition {
+                    path,
                     source: Box::new(source),
+                },
+                Some(StatusCode::CONFLICT | StatusCode::NOT_FOUND) if create_only => {
+                    Self::Generic {
+                        store: STORE,
+                        source: Box::new(source),
+                    }
                 }
-            }
-            Error::CompleteMultipartRequest { source, path, .. }
-            | Error::ListRequest { source, path } => source.error(STORE, path),
+                _ => source.error(STORE, path),
+            },
+            Error::ListRequest { source, path } => source.error(STORE, path),
             Error::DeleteObjectsRequest { source, paths } => source.error(STORE, paths.join(",")),
             _ => Self::Generic {
                 store: STORE,
@@ -609,15 +610,17 @@ impl S3Client {
         // https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
         // >   "The Content-MD5 request header is required for all Multi-Object Delete requests"
         // Some platforms, like MinIO, enforce this requirement and fail requests without the header.
-        let mut hasher = Md5::new();
-        hasher.update(&body);
-        builder = builder.header("Content-MD5", BASE64_STANDARD.encode(hasher.finalize()));
+        builder = builder.header("Content-MD5", md5_base64(&body)?);
 
         let response = builder
             .header(CONTENT_TYPE, "application/xml")
             .body(body)
             .with_aws_sigv4(authorizer, Some(digest))?
             .retryable(&self.config.retry_config)
+            // DeleteObjects can return `200 OK` with a top-level `<Error>` body
+            // (the documentation has a `MalformedXML` example). Per-key errors
+            // are nested in `<DeleteResult>` and are handled below.
+            // https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
             .retry_error_body(true)
             .send()
             .await
@@ -705,6 +708,9 @@ impl S3Client {
 
         self.request(Method::PUT, to)
             .idempotent(true)
+            // "If the error occurs during the copy operation, the error
+            // response is embedded in the `200 OK` response."
+            // https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
             .retry_error_body(true)
             .header(&COPY_SOURCE_HEADER, &source)
             .headers(self.config.encryption_headers.clone().into())
@@ -772,7 +778,7 @@ impl S3Client {
 
         request = match data {
             PutPartPayload::Part(payload) => request.with_payload(payload)?,
-            // UploadPartCopy on directory buckets requires IAM credentials.
+            // Handle embedded copy errors and use IAM credentials for directory buckets.
             PutPartPayload::Copy(path) => request
                 .header(
                     "x-amz-copy-source",
@@ -797,7 +803,8 @@ impl S3Client {
             Err(RequestError::Retry { source, .. })
                 if is_copy
                     && (source.status() == Some(StatusCode::CONFLICT)
-                        || source.is_s3_missing_upload()) =>
+                        || (source.status() == Some(StatusCode::NOT_FOUND)
+                            && source.s3_error_code_is("NoSuchUpload"))) =>
             {
                 return Err(crate::Error::Generic {
                     store: STORE,
@@ -915,6 +922,10 @@ impl S3Client {
         let response = request
             .retryable(&self.config.retry_config)
             .idempotent(true)
+            // "A request could fail after the initial `200 OK` response has
+            // been sent. This means that a `200 OK` response can contain
+            // either a success or an error."
+            // https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
             .retry_error_body(true)
             .send()
             .await
@@ -1105,6 +1116,8 @@ mod tests {
     use super::*;
     use crate::GetOptions;
     use crate::ObjectStore;
+    #[cfg(feature = "reqwest")]
+    use crate::ObjectStoreExt;
     use crate::aws::{AmazonS3, AmazonS3Builder};
     use crate::client::HttpClient;
     use crate::client::get::GetClient;
@@ -1115,6 +1128,8 @@ mod tests {
     use http::header::{AUTHORIZATION, CONTENT_LENGTH};
     use hyper::Request;
     use hyper::body::Incoming;
+    #[cfg(feature = "reqwest")]
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[cfg(feature = "reqwest")]
     #[tokio::test]
@@ -1242,7 +1257,7 @@ mod tests {
         mock.shutdown().await;
     }
 
-    #[cfg(feature = "reqwest")]
+    #[cfg(all(feature = "reqwest", feature = "md-5"))]
     #[tokio::test]
     async fn test_default_headers_signed_bulk_delete() {
         let mock = MockServer::new().await;
@@ -1268,8 +1283,10 @@ mod tests {
     /// connection just resets and the S3 retry logic can still surface an `Ok`
     /// result), so assertions placed inside the closure are silently ignored.
     /// We capture into shared state and assert in the test body instead.
+    #[cfg(feature = "reqwest")]
     type CapturedRequest = (Method, String, Option<String>);
 
+    #[cfg(feature = "reqwest")]
     fn capture(captured: &Arc<std::sync::Mutex<Vec<CapturedRequest>>>, req: &Request<Incoming>) {
         captured.lock().unwrap().push((
             req.method().clone(),
@@ -1281,6 +1298,7 @@ mod tests {
     /// Build an `AmazonS3` via the public builder so that `bucket_endpoint`
     /// is computed by the library from the addressing-style option — i.e.
     /// the option under test actually drives the URL the client emits.
+    #[cfg(feature = "reqwest")]
     fn make_store(mock: &MockServer, virtual_hosted: bool, disable_bulk_delete: bool) -> AmazonS3 {
         AmazonS3Builder::new()
             .with_endpoint(mock.url())
@@ -1294,6 +1312,7 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(all(feature = "reqwest", feature = "md-5"))]
     #[tokio::test]
     async fn test_delete_default() {
         // Default: path-style + bulk delete enabled.
@@ -1323,6 +1342,31 @@ mod tests {
         mock.shutdown().await;
     }
 
+    #[cfg(all(feature = "reqwest", not(feature = "md-5")))]
+    #[tokio::test]
+    async fn test_delete_default_without_md5() {
+        let mock = MockServer::new().await;
+        let captured: Arc<std::sync::Mutex<Vec<CapturedRequest>>> = Default::default();
+        let c = Arc::clone(&captured);
+        mock.push_fn(move |req| {
+            capture(&c, &req);
+            Response::builder().status(204).body(String::new()).unwrap()
+        });
+
+        let store = make_store(&mock, false, false);
+        let locations = futures_util::stream::iter(vec![Ok(Path::from("foo"))]).boxed();
+        let deleted: Vec<_> = store.delete_stream(locations).try_collect().await.unwrap();
+        assert_eq!(deleted, vec![Path::from("foo")]);
+
+        let captured = captured.lock().unwrap().clone();
+        assert_eq!(
+            captured,
+            vec![(Method::DELETE, "/test-bucket/foo".into(), None)]
+        );
+        mock.shutdown().await;
+    }
+
+    #[cfg(feature = "reqwest")]
     #[tokio::test]
     async fn test_delete_default_with_disable_bulk() {
         // Path-style + bulk delete disabled.
@@ -1359,6 +1403,7 @@ mod tests {
         mock.shutdown().await;
     }
 
+    #[cfg(all(feature = "reqwest", feature = "md-5"))]
     #[tokio::test]
     async fn test_delete_virtual_hosted() {
         // Virtual-hosted style + bulk delete enabled.
@@ -1389,6 +1434,7 @@ mod tests {
         mock.shutdown().await;
     }
 
+    #[cfg(feature = "reqwest")]
     #[tokio::test]
     async fn test_delete_virtual_hosted_with_disable_bulk() {
         // Virtual-hosted style + bulk delete disabled.
@@ -1520,6 +1566,96 @@ mod tests {
             .unwrap();
 
         crate::client::mock_server::assert_list_error_mapping(&mock, &store, STORE).await;
+        mock.shutdown().await;
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn test_s3_200_xml_error_handling() {
+        let mock = MockServer::new().await;
+        let retry = crate::RetryConfig {
+            backoff: crate::BackoffConfig {
+                init_backoff: std::time::Duration::from_millis(1),
+                ..Default::default()
+            },
+            max_retries: 2,
+            ..Default::default()
+        };
+        let store = AmazonS3Builder::new()
+            .with_endpoint(mock.url())
+            .with_bucket_name("test-bucket")
+            .with_region("us-east-1")
+            .with_allow_http(true)
+            .with_skip_signature(true)
+            .with_retry(retry)
+            .build()
+            .unwrap();
+        let (c, src, dst) = (&store.client, Path::from("src"), Path::from("dst"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let push_xml = |body: &'static str| {
+            let calls = Arc::clone(&calls);
+            mock.push_fn(move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Response::new(body.to_string())
+            });
+        };
+
+        // 1. complete_multipart: InternalError in <Key> succeeds in 1 request
+        push_xml(
+            "<CompleteMultipartUploadResult><Key>logs/InternalError.parquet</Key><ETag>\"e1\"</ETag></CompleteMultipartUploadResult>",
+        );
+        let key = Path::from("logs/InternalError.parquet");
+        let parts = vec![PartId {
+            content_id: "\"p1\"".into(),
+        }];
+        let res = c
+            .complete_multipart(&key, "u1", parts, CompleteMultipartMode::Overwrite)
+            .await
+            .unwrap();
+        assert_eq!(res.e_tag.as_deref(), Some("\"e1\""));
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
+
+        // 2. bulk_delete_request: per-object error in 1 request; top-level SlowDown retries
+        push_xml(
+            "<DeleteResult><Error><Key>a</Key><Code>InternalError</Code><Message>err</Message></Error></DeleteResult>",
+        );
+        let res = c.bulk_delete_request(vec![Path::from("a")]).await.unwrap();
+        assert!(
+            res[0]
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("InternalError")
+        );
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
+
+        push_xml("<Error><Code>SlowDown</Code></Error>");
+        push_xml("<DeleteResult><Deleted><Key>a</Key></Deleted></DeleteResult>");
+        let res = c.bulk_delete_request(vec![Path::from("a")]).await.unwrap();
+        assert_eq!(res[0].as_ref().unwrap(), &Path::from("a"));
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 2);
+
+        // 3. put_part (UploadPartCopy): 200 InternalError retries and succeeds
+        push_xml("<Error><Code>InternalError</Code></Error>");
+        push_xml("<CopyPartResult><ETag>\"p1\"</ETag></CopyPartResult>");
+        let part = c
+            .put_part(&dst, &"u1".into(), 0, PutPartPayload::Copy(&src))
+            .await
+            .unwrap();
+        assert!(part.content_id.contains("p1"));
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 2);
+
+        // 4. copy: whitespace-prefixed 200 InternalError retries; 200 AccessDenied fails immediately
+        push_xml(" \n\t <?xml version=\"1.0\"?><Error><Code>InternalError</Code></Error>");
+        push_xml("<CopyObjectResult><ETag>\"ok\"</ETag></CopyObjectResult>");
+        store.copy(&src, &dst).await.unwrap();
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 2);
+
+        push_xml("<Error><Code>AccessDenied</Code></Error>");
+        let err = store.copy(&src, &dst).await.unwrap_err();
+        assert!(err.to_string().contains("AccessDenied"), "{err}");
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
+
         mock.shutdown().await;
     }
 }
