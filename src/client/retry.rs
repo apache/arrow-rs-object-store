@@ -31,7 +31,42 @@ use tracing::info;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use web_time::{Duration, Instant};
 
-/// Retry request error
+/// A terminal HTTP request failure after the configured retry policy stops.
+///
+/// Provider operations may wrap this error in [`crate::Error`]. Callers that
+/// need the response status or body can find it by walking the error source
+/// chain and downcasting to `RetryError`.
+///
+/// # Example
+///
+/// Find the `RetryError`, if any, behind an [`Error`](crate::Error):
+///
+/// ```
+/// use object_store::RetryError;
+/// use std::error::Error;
+///
+/// /// Returns the first `RetryError` in the source chain
+/// fn find_retry_error(error: &object_store::Error) -> Option<&RetryError> {
+///     let mut current: &(dyn Error + 'static) = error;
+///     loop {
+///         if let Some(retry_error) = current.downcast_ref::<RetryError>() {
+///             return Some(retry_error);
+///         }
+///         current = current.source()?;
+///     }
+/// }
+///
+/// /// Returns true if the request failed with HTTP 429 or an S3 `SlowDown` response
+/// fn is_throttled(error: &object_store::Error) -> bool {
+///     let Some(retry_error) = find_retry_error(error) else {
+///         return false;
+///     };
+///     // The status and body of the final response, if one was received
+///     let status = retry_error.status().map(|status| status.as_u16());
+///     let body = retry_error.body().unwrap_or_default();
+///     status == Some(429) || (status == Some(503) && body.contains("<Code>SlowDown</Code>"))
+/// }
+/// ```
 #[derive(Debug)]
 pub struct RetryError(Box<RetryErrorImpl>);
 
@@ -111,7 +146,7 @@ impl RetryContext {
 
 /// The reason a request failed
 #[derive(Debug, thiserror::Error)]
-pub enum RequestError {
+pub(crate) enum RequestError {
     #[error(
         "Received redirect without LOCATION, this normally indicates an incorrectly configured region"
     )]
@@ -135,11 +170,11 @@ pub enum RequestError {
 
 impl RetryError {
     /// Returns the underlying [`RequestError`]
-    pub fn inner(&self) -> &RequestError {
+    pub(crate) fn inner(&self) -> &RequestError {
         &self.0.inner
     }
 
-    /// Returns the status code associated with this error if any
+    /// Returns the HTTP status associated with the terminal response, if any.
     pub fn status(&self) -> Option<StatusCode> {
         match self.inner() {
             RequestError::Status { status, .. } | RequestError::Response { status, .. } => {
@@ -149,7 +184,10 @@ impl RetryError {
         }
     }
 
-    /// Returns the error body if any
+    /// Returns the terminal response body captured by the retry loop, if any.
+    ///
+    /// The body is provider-specific and callers are responsible for parsing
+    /// it according to the object store they configured.
     pub fn body(&self) -> Option<&str> {
         match self.inner() {
             RequestError::Status { body, .. } => body.as_deref(),
@@ -158,7 +196,7 @@ impl RetryError {
         }
     }
 
-    pub fn error(self, store: &'static str, path: String) -> crate::Error {
+    pub(crate) fn error(self, store: &'static str, path: String) -> crate::Error {
         match self.status() {
             Some(StatusCode::NOT_FOUND) => crate::Error::NotFound {
                 path,
