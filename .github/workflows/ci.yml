@@ -64,6 +64,8 @@ jobs:
           fi
           echo "✅ *-base features do not enable reqwest"
       - name: Verify S3 feature dependencies on MD5
+        # Keep `aws-core` free of MD5 dependencies so S3 can be used in
+        # FIPS-compliant builds that prohibit the use of MD5.
         run: |
           core=$(cargo tree --no-default-features --features aws-core --edges normal --prefix none -f '{p}')
           if printf '%s\n' "$core" | grep -E '^(md-5|md5|md5-asm) v'; then
