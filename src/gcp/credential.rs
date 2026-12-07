@@ -840,6 +840,11 @@ impl GCSAuthorizer {
     /// <https://cloud.google.com/storage/docs/authentication/canonical-requests>
     fn canonicalize_request(url: &Url, method: &Method, headers: &HeaderMap) -> String {
         let verb = method.as_str();
+        // The resource path must be percent-encoded with `STRICT_PATH_ENCODE_SET`.
+        // `GoogleCloudStorageConfig::path_url` already encodes it that way, and signing the
+        // path exactly as it appears in the URL keeps the signature and the request in sync.
+        //
+        // <https://cloud.google.com/storage/docs/authentication/canonical-requests#about-resource-path>
         let path = url.path();
         let query = Self::canonicalize_query(url);
         let (canonical_headers, signed_headers) = Self::canonicalize_headers(headers);
@@ -1187,5 +1192,164 @@ x-goog-meta-reviewer:jane,john"
             "text/plain; charset=utf-8"
         );
         assert_eq!(trim_header_value("single"), "single");
+    }
+
+    #[test]
+    fn signed_url_encodes_sub_delims_in_path() {
+        struct RecordingSigner(Arc<parking_lot::Mutex<Option<String>>>);
+        impl Signer for RecordingSigner {
+            fn sign(&self, string_to_sign: &[u8]) -> crate::Result<Vec<u8>> {
+                *self.0.lock() = Some(String::from_utf8(string_to_sign.to_vec()).unwrap());
+                Ok(SIGNATURE_BYTES.to_vec())
+            }
+        }
+
+        let date = DateTime::parse_from_rfc3339("2026-12-03T09:20:11Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let email = "service-account@example.com";
+        let captured = Arc::new(parking_lot::Mutex::new(None));
+        let authorizer = GCSAuthorizer {
+            date: Some(date),
+            credential: Arc::new(GcpSigningCredential {
+                email: email.into(),
+                private_key: Some(ServiceAccountKey::new(Box::new(RecordingSigner(
+                    Arc::clone(&captured),
+                )))),
+            }),
+        };
+        let config = GoogleCloudStorageConfig {
+            base_url: DEFAULT_GCS_BASE_URL.into(),
+            credentials: Arc::new(StaticCredentialProvider::new(GcpCredential {
+                bearer: "bearer".into(),
+            })),
+            signing_credentials: Arc::new(StaticCredentialProvider::new(GcpSigningCredential {
+                email: email.into(),
+                private_key: None,
+            })),
+            crypto: None,
+            bucket_name: "example-bucket".into(),
+            retry_config: RetryConfig::default(),
+            client_options: ClientOptions::default(),
+            skip_signature: false,
+            disable_bulk_delete: false,
+        };
+
+        let path = crate::path::Path::from("data/year=2026/month=12/day=03/file.parquet");
+        let expected_path = "/example-bucket/data/year%3D2026/month%3D12/day%3D03/file.parquet";
+        let mut url = Url::parse(&config.path_url(&path)).unwrap();
+        assert_eq!(url.path(), expected_path);
+
+        let client =
+            GoogleCloudStorageClient::new(config, HttpClient::new(UnusedHttpService)).unwrap();
+        let extra_query = [
+            ("partNumber".to_string(), "4".to_string()),
+            ("uploadId".to_string(), "example-upload-id".to_string()),
+        ];
+
+        #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
+        let crypto = crate::client::crypto_provider(None).unwrap();
+        #[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
+        let crypto: &dyn CryptoProvider = &FixedCryptoProvider;
+
+        futures_executor::block_on(authorizer.sign_with(
+            crypto,
+            Method::PUT,
+            &mut url,
+            &extra_query,
+            &HeaderMap::new(),
+            Duration::from_secs(3600),
+            &client,
+        ))
+        .unwrap();
+
+        assert_eq!(url.path(), expected_path);
+
+        // Remove X-Goog-Signature to inspect the canonical request as signed.
+        let mut canonical_url = url.clone();
+        let query_without_sig: Vec<(String, String)> = url
+            .query_pairs()
+            .filter(|(k, _)| k != "X-Goog-Signature")
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        canonical_url.set_query(None);
+        append_strict_query_pairs(&mut canonical_url, &query_without_sig);
+
+        let mut headers = HeaderMap::new();
+        headers.insert("host", DEFAULT_GCS_SIGN_BLOB_HOST.parse().unwrap());
+        let canonical_request =
+            GCSAuthorizer::canonicalize_request(&canonical_url, &Method::PUT, &headers);
+        assert_eq!(
+            canonical_request,
+            format!(
+                "PUT\n\
+                 {expected_path}\n\
+                 X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=service-account%40example.com%2F20261203%2Fauto%2Fstorage%2Fgoog4_request&X-Goog-Date=20261203T092011Z&X-Goog-Expires=3600&X-Goog-SignedHeaders=host&partNumber=4&uploadId=example-upload-id\n\
+                 host:storage.googleapis.com\n\
+                 \n\
+                 host\n\
+                 UNSIGNED-PAYLOAD"
+            )
+        );
+
+        #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
+        assert_eq!(
+            captured.lock().as_deref(),
+            Some(
+                "GOOG4-RSA-SHA256\n\
+                 20261203T092011Z\n\
+                 20261203/auto/storage/goog4_request\n\
+                 f4fb90f8fe755572d57ea538845a7ca6439ab0c6d966c572f06bad6e64cb095f"
+            )
+        );
+        #[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
+        assert!(captured.lock().is_some());
+    }
+
+    #[test]
+    fn signed_url_does_not_double_encode_path() {
+        let config = GoogleCloudStorageConfig {
+            base_url: DEFAULT_GCS_BASE_URL.into(),
+            credentials: Arc::new(StaticCredentialProvider::new(GcpCredential {
+                bearer: "bearer".into(),
+            })),
+            signing_credentials: Arc::new(StaticCredentialProvider::new(GcpSigningCredential {
+                email: "service-account@example.com".into(),
+                private_key: None,
+            })),
+            crypto: None,
+            bucket_name: "bucket".into(),
+            retry_config: RetryConfig::default(),
+            client_options: ClientOptions::default(),
+            skip_signature: false,
+            disable_bulk_delete: false,
+        };
+
+        let path = crate::path::Path::parse("a b/100%.bin").unwrap();
+        let url = Url::parse(&config.path_url(&path)).unwrap();
+        assert_eq!(url.path(), "/bucket/a%20b/100%25.bin");
+
+        let mut headers = HeaderMap::new();
+        headers.insert("host", DEFAULT_GCS_SIGN_BLOB_HOST.parse().unwrap());
+        let canonical = GCSAuthorizer::canonicalize_request(&url, &Method::PUT, &headers);
+        assert!(canonical.starts_with("PUT\n/bucket/a%20b/100%25.bin\n"));
+
+        // Characters that `Url::parse` would otherwise leave unencoded, or treat as the start of
+        // the query (`?`) or fragment (`#`), are encoded by `path_url`, so the URL path is
+        // already in canonical form and is signed as is.
+        for (raw, expected) in [
+            ("run=1/k:v@x", "/bucket/run%3D1/k%3Av%40x"),
+            ("a?b#c/d&e+f", "/bucket/a%3Fb%23c/d%26e%2Bf"),
+            ("a%2Fb/~-_.", "/bucket/a%252Fb/~-_."),
+            ("é/(1)!*'", "/bucket/%C3%A9/%281%29%21%2A%27"),
+        ] {
+            let path = crate::path::Path::parse(raw).unwrap();
+            let url = Url::parse(&config.path_url(&path)).unwrap();
+            assert_eq!(url.path(), expected);
+            assert_eq!(url.query(), None);
+            assert_eq!(url.fragment(), None);
+            let canonical = GCSAuthorizer::canonicalize_request(&url, &Method::PUT, &headers);
+            assert!(canonical.starts_with(&format!("PUT\n{expected}\n")));
+        }
     }
 }

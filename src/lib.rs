@@ -17,6 +17,9 @@
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![deny(rustdoc::broken_intra_doc_links, rustdoc::bare_urls, rust_2018_idioms)]
+// Newer clippy versions report this lint inside the `From` impls that
+// `thiserror` generates for `#[from]` fields, which can not be fixed here
+#![allow(clippy::redundant_field_names)]
 #![warn(
     missing_copy_implementations,
     missing_debug_implementations,
@@ -84,7 +87,7 @@
     doc = "* [`gcp`]: [Google Cloud Storage](https://cloud.google.com/storage/) support. See [`GoogleCloudStorageBuilder`](gcp::GoogleCloudStorageBuilder)"
 )]
 #![cfg_attr(
-    feature = "aws-base",
+    feature = "aws-core",
     doc = "* [`aws`]: [Amazon S3](https://aws.amazon.com/s3/). See [`AmazonS3Builder`](aws::AmazonS3Builder)"
 )]
 #![cfg_attr(
@@ -556,10 +559,14 @@
 //! | `azure` | `azure-base` + `reqwest` + `aws-lc-rs` | Azure Blob Storage with the built-in HTTP transport. |
 //! | `gcp` | `gcp-base` + `reqwest` + `aws-lc-rs` | Google Cloud Storage with the built-in HTTP transport. |
 //! | `http` | `http-base` + `reqwest` + `aws-lc-rs` | HTTP/WebDAV with the built-in HTTP transport. |
-//! | `aws-base` |  | S3 without `reqwest` or crypto; supply your own [`HttpConnector`] and [`client::CryptoProvider`]. |
+//! | `aws-base` | `aws-core` + `md-5` | S3 with bulk delete and SSE-C. Supply your own [`HttpConnector`] and [`client::CryptoProvider`]. |
+//! | `aws-core` | `cloud-base` + `crc-fast` | S3 without `md-5`, `reqwest`, or a bundled signing provider. Without MD5 support, deletes use single-object requests and SSE-C is unavailable. |
 //! | `azure-base` |  | Azure without `reqwest` or crypto; supply your own [`HttpConnector`] and [`client::CryptoProvider`]. |
 //! | `gcp-base` |  | GCS without `reqwest` or crypto; supply your own [`HttpConnector`] and [`client::CryptoProvider`]. |
 //! | `http-base` |  | HTTP/WebDAV without `reqwest`; supply your own [`HttpConnector`]. |
+//!
+//! Cargo combines features requested by dependencies that use `object_store`.
+//! If another dependency enables `aws-base` or `aws`, it also enables `md-5`.
 //!
 //! ## Transport and crypto features
 //!
@@ -673,7 +680,74 @@
 //! tokio Runtime for I/O requests. To replace `reqwest` entirely (rather than
 //! tweak the bundled transport) see [Disabling `reqwest`](#disabling-reqwest).
 //!
+//! For example, to add a header to every request, wrap the [`HttpClient`] created by
+//! [`ReqwestConnector`] in your own [`HttpService`] and register it with
+//! `with_http_connector`:
+//!
+//! ```ignore-wasm32
+//! # #[cfg(feature = "aws")] {
+//! use async_trait::async_trait;
+//! use http::{HeaderName, HeaderValue};
+//! use object_store::aws::AmazonS3Builder;
+//! use object_store::client::{
+//!     HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService,
+//!     ReqwestConnector,
+//! };
+//! use object_store::ClientOptions;
+//!
+//! /// Adds a header to each request before sending it with the wrapped client
+//! #[derive(Debug)]
+//! struct AddHeader {
+//!     inner: HttpClient,
+//!     name: HeaderName,
+//!     value: HeaderValue,
+//! }
+//!
+//! #[async_trait]
+//! impl HttpService for AddHeader {
+//!     async fn call(&self, mut req: HttpRequest) -> Result<HttpResponse, HttpError> {
+//!         req.headers_mut().insert(self.name.clone(), self.value.clone());
+//!         self.inner.execute(req).await
+//!     }
+//! }
+//!
+//! /// Creates [`AddHeader`] clients on top of the default `reqwest` transport
+//! #[derive(Debug)]
+//! struct AddHeaderConnector {
+//!     name: HeaderName,
+//!     value: HeaderValue,
+//! }
+//!
+//! impl HttpConnector for AddHeaderConnector {
+//!     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
+//!         Ok(HttpClient::new(AddHeader {
+//!             inner: ReqwestConnector::default().connect(options)?,
+//!             name: self.name.clone(),
+//!             value: self.value.clone(),
+//!         }))
+//!     }
+//! }
+//!
+//! let store = AmazonS3Builder::new()
+//!     .with_bucket_name("my-bucket")
+//!     .with_region("us-east-1")
+//!     .with_http_connector(AddHeaderConnector {
+//!         name: HeaderName::from_static("x-request-source"),
+//!         value: HeaderValue::from_static("my-app"),
+//!     })
+//!     .build()
+//!     .unwrap();
+//! # }
+//! ```
+//!
+//! Note that the [`HttpService`] sees each request after it has been signed, so headers
+//! added there are not covered by the request signature. Some services reject unsigned
+//! headers, for example S3 requires every `x-amz-*` header to be signed.
+//!
 //! [`HttpConnector`]: client::HttpConnector
+//! [`HttpClient`]: client::HttpClient
+//! [`HttpService`]: client::HttpService
+//! [`ReqwestConnector`]: client::ReqwestConnector
 //!
 //! # Disabling `reqwest`
 //!
@@ -706,7 +780,7 @@
 //!
 //! [`reqwest`]: https://crates.io/crates/reqwest
 
-#[cfg(feature = "aws-base")]
+#[cfg(feature = "aws-core")]
 pub mod aws;
 #[cfg(feature = "azure-base")]
 pub mod azure;
@@ -727,7 +801,7 @@ pub mod memory;
 pub mod path;
 pub mod prefix;
 pub mod registry;
-#[cfg(any(feature = "aws-base", feature = "azure-base", feature = "gcp-base"))]
+#[cfg(any(feature = "aws-core", feature = "azure-base", feature = "gcp-base"))]
 pub mod retry;
 #[cfg(feature = "cloud-base")]
 pub mod signer;
@@ -740,7 +814,8 @@ pub mod client;
 #[cfg(feature = "cloud-base")]
 pub use client::{
     ClientConfigKey, ClientOptions, CredentialProvider, StaticCredentialProvider,
-    backoff::BackoffConfig, retry::RetryConfig,
+    backoff::BackoffConfig,
+    retry::{RetryConfig, RetryError},
 };
 
 #[cfg(all(
@@ -1709,13 +1784,13 @@ impl GetOptions {
                     source: format!("{etag} does not match {m}").into(),
                 });
             }
-        } else if let Some(date) = self.if_unmodified_since {
-            if last_modified > date {
-                return Err(Error::Precondition {
-                    path: meta.location.to_string(),
-                    source: format!("{date} < {last_modified}").into(),
-                });
-            }
+        } else if let Some(date) = self.if_unmodified_since
+            && last_modified > date
+        {
+            return Err(Error::Precondition {
+                path: meta.location.to_string(),
+                source: format!("{date} < {last_modified}").into(),
+            });
         }
 
         if let Some(m) = &self.if_none_match {
@@ -1725,13 +1800,13 @@ impl GetOptions {
                     source: format!("{etag} matches {m}").into(),
                 });
             }
-        } else if let Some(date) = self.if_modified_since {
-            if last_modified <= date {
-                return Err(Error::NotModified {
-                    path: meta.location.to_string(),
-                    source: format!("{date} >= {last_modified}").into(),
-                });
-            }
+        } else if let Some(date) = self.if_modified_since
+            && last_modified <= date
+        {
+            return Err(Error::NotModified {
+                path: meta.location.to_string(),
+                source: format!("{date} >= {last_modified}").into(),
+            });
         }
         Ok(())
     }
@@ -1873,7 +1948,17 @@ impl GetResult {
                 })
                 .await
             }
-            GetResultPayload::Stream(s) => collect_bytes(s, Some(len)).await,
+            GetResultPayload::Stream(s) => {
+                let bytes = collect_bytes(s, Some(len)).await?;
+                let actual = bytes.len() as u64;
+                if actual != len {
+                    return Err(Error::Generic {
+                        store: "GetResult",
+                        source: format!("expected {len} bytes, got {actual}").into(),
+                    });
+                }
+                Ok(bytes)
+            }
         }
     }
 
@@ -2427,7 +2512,7 @@ mod tests {
         store.list(Some(&path))
     }
 
-    #[cfg(any(feature = "azure-base", feature = "aws-base"))]
+    #[cfg(any(feature = "azure-base", feature = "aws-core"))]
     pub(crate) async fn signing<T>(integration: &T)
     where
         T: ObjectStore + signer::Signer,
@@ -2450,7 +2535,7 @@ mod tests {
         assert_eq!(data, loaded);
     }
 
-    #[cfg(any(feature = "aws-base", feature = "azure-base"))]
+    #[cfg(any(feature = "aws-core", feature = "azure-base"))]
     pub(crate) async fn tagging<F, Fut>(storage: Arc<dyn ObjectStore>, validate: bool, get_tags: F)
     where
         F: Fn(Path) -> Fut + Send + Sync,
