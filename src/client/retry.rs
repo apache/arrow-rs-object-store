@@ -442,8 +442,7 @@ impl RetryableRequest {
                 Ok(r) => {
                     let status = r.status();
                     if status.is_success() {
-                        // For certain S3 requests (CopyObject, UploadPartCopy,
-                        // CompleteMultipartUpload, DeleteObjects), an HTTP 200 response may
+                        // For certain S3 requests, an HTTP 200 response may
                         // contain an XML `<Error>` body. Retry transient error codes as if they
                         // were 5xx responses, and fail immediately on non-retryable error codes.
                         //
