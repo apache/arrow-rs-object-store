@@ -39,6 +39,7 @@ use http::{Method, StatusCode};
 use std::{sync::Arc, time::Duration};
 use url::Url;
 
+use crate::aws::checksum::MD5_AVAILABLE;
 use crate::aws::client::{CompleteMultipartMode, PutPartPayload, RequestError, S3Client};
 use crate::client::CredentialProvider;
 use crate::client::get::GetClientExt;
@@ -339,8 +340,7 @@ impl ObjectStore for AmazonS3 {
     ) -> BoxStream<'static, Result<Path>> {
         let client = Arc::clone(&self.client);
 
-        #[cfg(feature = "md-5")]
-        if !client.config.disable_bulk_delete {
+        if MD5_AVAILABLE && !client.config.disable_bulk_delete {
             return locations
                 .try_chunks(1_000)
                 .map(move |locations| {
@@ -359,9 +359,6 @@ impl ObjectStore for AmazonS3 {
                 .try_flatten()
                 .boxed();
         }
-
-        #[cfg(not(feature = "md-5"))]
-        let _ = client.config.disable_bulk_delete;
 
         // Some S3-compatible providers do not implement `DeleteObjects`.
         // Without MD5, S3's bulk delete protocol cannot be used either.

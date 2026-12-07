@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::aws::checksum::{MD5_AVAILABLE, md5_base64};
 use crate::aws::client::{S3Client, S3Config};
 use crate::aws::credential::{
     EKSPodCredentialProvider, InstanceCredentialProvider, SessionProvider, TaskCredentialProvider,
@@ -27,14 +28,10 @@ use crate::aws::{
 use crate::client::{CryptoProvider, HttpConnector, TokenCredentialProvider, http_connector};
 use crate::config::ConfigValue;
 use crate::{ClientConfigKey, ClientOptions, Result, RetryConfig, StaticCredentialProvider};
-#[cfg(feature = "md-5")]
 use base64::Engine;
-#[cfg(feature = "md-5")]
 use base64::prelude::BASE64_STANDARD;
 use http::header::{HeaderMap, HeaderValue};
 use itertools::Itertools;
-#[cfg(feature = "md-5")]
-use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -1529,15 +1526,14 @@ impl S3EncryptionHeaders {
                     );
                 }
             }
-            #[cfg(not(feature = "md-5"))]
             S3EncryptionType::SseC => {
-                let _ = encryption_customer_key_base64;
-                return Err(crate::Error::NotSupported {
-                    source: "SSE-C requires MD5 support, which the aws-base feature enables".into(),
-                });
-            }
-            #[cfg(feature = "md-5")]
-            S3EncryptionType::SseC => {
+                if !MD5_AVAILABLE {
+                    return Err(crate::Error::NotSupported {
+                        source: "SSE-C requires MD5 support, which the aws-base feature enables"
+                            .into(),
+                    });
+                }
+
                 headers.insert(
                     "x-amz-server-side-encryption-customer-algorithm",
                     HeaderValue::from_static("AES256"),
@@ -1559,9 +1555,7 @@ impl S3EncryptionHeaders {
                             source: Box::new(err),
                         }
                     })?;
-                    let mut hasher = Md5::new();
-                    hasher.update(decoded_key);
-                    let md5 = BASE64_STANDARD.encode(hasher.finalize());
+                    let md5 = md5_base64(&decoded_key)?;
                     let mut md5_header_value: HeaderValue =
                         md5.try_into()
                             .map_err(|err| Error::InvalidEncryptionHeader {

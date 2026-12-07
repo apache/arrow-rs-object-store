@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::aws::builder::S3EncryptionHeaders;
-use crate::aws::checksum::Checksum;
+use crate::aws::checksum::{Checksum, md5_base64};
 use crate::aws::credential::{AwsCredential, CredentialExt};
 use crate::aws::{
     AwsAuthorizer, AwsCredentialProvider, COPY_SOURCE_HEADER, S3ConditionalPut, S3CopyIfNotExists,
@@ -45,24 +45,16 @@ use crate::{
 use async_trait::async_trait;
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
-use bytes::Buf;
-#[cfg(feature = "md-5")]
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use http::header::{
     CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH,
     CONTENT_TYPE,
 };
 use http::{HeaderMap, HeaderName, Method};
-#[cfg(feature = "md-5")]
 use itertools::Itertools;
-#[cfg(feature = "md-5")]
-use md5::{Digest, Md5};
 use percent_encoding::{PercentEncode, utf8_percent_encode};
-#[cfg(feature = "md-5")]
 use quick_xml::events::{self as xml_events};
-#[cfg(feature = "md-5")]
-use serde::Deserialize;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 const VERSION_HEADER: &str = "x-amz-version-id";
@@ -75,14 +67,12 @@ const STORAGE_CLASS: &str = "x-amz-storage-class";
 /// A specialized `Error` for object store-related errors
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
-    #[cfg(feature = "md-5")]
     #[error("Error performing DeleteObjects request: {}", source)]
     DeleteObjectsRequest {
         source: crate::client::retry::RetryError,
         paths: Vec<String>,
     },
 
-    #[cfg(feature = "md-5")]
     #[error(
         "DeleteObjects request failed for key {}: {} (code: {})",
         path,
@@ -95,11 +85,9 @@ pub(crate) enum Error {
         message: String,
     },
 
-    #[cfg(feature = "md-5")]
     #[error("Error getting DeleteObjects response body: {}", source)]
     DeleteObjectsResponse { source: HttpError },
 
-    #[cfg(feature = "md-5")]
     #[error("Got invalid DeleteObjects response: {}", source)]
     InvalidDeleteObjectsResponse {
         source: Box<dyn std::error::Error + Send + Sync + 'static>,
@@ -141,7 +129,6 @@ impl From<Error> for crate::Error {
     fn from(err: Error) -> Self {
         match err {
             Error::CompleteMultipartRequest { source, path } => source.error(STORE, path),
-            #[cfg(feature = "md-5")]
             Error::DeleteObjectsRequest { source, paths } => source.error(STORE, paths.join(",")),
             _ => Self::Generic {
                 store: STORE,
@@ -167,7 +154,6 @@ pub(crate) enum CompleteMultipartMode {
     Create,
 }
 
-#[cfg(feature = "md-5")]
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase", rename = "DeleteResult")]
 struct BatchDeleteResponse {
@@ -175,7 +161,6 @@ struct BatchDeleteResponse {
     content: Vec<DeleteObjectResult>,
 }
 
-#[cfg(feature = "md-5")]
 #[derive(Deserialize)]
 enum DeleteObjectResult {
     #[allow(unused)]
@@ -183,7 +168,6 @@ enum DeleteObjectResult {
     Error(DeleteError),
 }
 
-#[cfg(feature = "md-5")]
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase", rename = "Deleted")]
 struct DeletedObject {
@@ -191,7 +175,6 @@ struct DeletedObject {
     key: String,
 }
 
-#[cfg(feature = "md-5")]
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase", rename = "Error")]
 struct DeleteError {
@@ -200,7 +183,6 @@ struct DeleteError {
     message: String,
 }
 
-#[cfg(feature = "md-5")]
 impl From<DeleteError> for Error {
     fn from(err: DeleteError) -> Self {
         Self::DeleteFailed {
@@ -545,7 +527,6 @@ impl S3Client {
     /// there was an error for a certain path, the error will be returned in the
     /// vector. If there was an issue with making the overall request, an error
     /// will be returned at the top level.
-    #[cfg(feature = "md-5")]
     pub(crate) async fn bulk_delete_request(&self, paths: Vec<Path>) -> Result<Vec<Result<Path>>> {
         if paths.is_empty() {
             return Ok(Vec::new());
@@ -610,9 +591,7 @@ impl S3Client {
         // https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
         // >   "The Content-MD5 request header is required for all Multi-Object Delete requests"
         // Some platforms, like MinIO, enforce this requirement and fail requests without the header.
-        let mut hasher = Md5::new();
-        hasher.update(&body);
-        builder = builder.header("Content-MD5", BASE64_STANDARD.encode(hasher.finalize()));
+        builder = builder.header("Content-MD5", md5_base64(&body)?);
 
         let response = builder
             .header(CONTENT_TYPE, "application/xml")
@@ -657,12 +636,9 @@ impl S3Client {
 
     /// Make a single-object S3 Delete request <https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html>
     ///
-    /// This issues a plain `DELETE /key` request, which is part of the core S3
-    /// API and is supported by every S3-compatible provider.
-    #[cfg_attr(
-        feature = "md-5",
-        doc = "See [`bulk_delete_request`](Self::bulk_delete_request) for multi-object deletes."
-    )]
+    /// Unlike [`bulk_delete_request`](Self::bulk_delete_request), this issues a
+    /// plain `DELETE /key` request, which is part of the core S3 API and is
+    /// supported by every S3-compatible provider.
     pub(crate) async fn delete_request(&self, path: &Path) -> Result<()> {
         self.request(Method::DELETE, path).send().await?;
         Ok(())
