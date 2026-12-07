@@ -506,8 +506,7 @@ impl GoogleCloudStorageBuilder {
     /// into a single [JSON API batch request] (`POST /batch/storage/v1`).
     ///
     /// Batching is more efficient when deleting many objects, but may not be
-    /// implemented by GCS-compatible services or proxies. Setting this to `true`
-    /// restores the single-object delete behaviour.
+    /// implemented by GCS-compatible services or proxies.
     ///
     /// [JSON API batch request]: https://cloud.google.com/storage/docs/batch
     pub fn with_disable_bulk_delete(mut self, disable: bool) -> Self {
