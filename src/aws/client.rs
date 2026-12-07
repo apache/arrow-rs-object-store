@@ -603,6 +603,10 @@ impl S3Client {
             .body(body)
             .with_aws_sigv4(authorizer, Some(digest))?
             .retryable(&self.config.retry_config)
+            // DeleteObjects can return `200 OK` with a top-level `<Error>` body
+            // (the documentation has a `MalformedXML` example). Per-key errors
+            // are nested in `<DeleteResult>` and are handled below.
+            // https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
             .retry_error_body(true)
             .send()
             .await
@@ -690,6 +694,9 @@ impl S3Client {
 
         self.request(Method::PUT, to)
             .idempotent(true)
+            // "If the error occurs during the copy operation, the error
+            // response is embedded in the `200 OK` response."
+            // https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
             .retry_error_body(true)
             .header(&COPY_SOURCE_HEADER, &source)
             .headers(self.config.encryption_headers.clone().into())
@@ -757,7 +764,12 @@ impl S3Client {
 
         request = match data {
             PutPartPayload::Part(payload) => request.with_payload(payload)?,
-            PutPartPayload::Copy(path) => request.header(
+            // The UploadPartCopy documentation does not explicitly mention errors in a
+            // `200 OK` response, but the ones for CopyObject do
+            // so check the body for an embedded error here as well.
+            // https://docs.aws.amazon.com/AmazonS3/latest/API/API_UploadPartCopy.html
+            // https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
+            PutPartPayload::Copy(path) => request.retry_error_body(true).header(
                 "x-amz-copy-source",
                 &format!("{}/{}", self.config.bucket, encode_path(path)),
             ),
@@ -873,6 +885,10 @@ impl S3Client {
         let response = request
             .retryable(&self.config.retry_config)
             .idempotent(true)
+            // "A request could fail after the initial `200 OK` response has
+            // been sent. This means that a `200 OK` response can contain
+            // either a success or an error."
+            // https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
             .retry_error_body(true)
             .send()
             .await
@@ -1062,6 +1078,8 @@ mod tests {
     use super::*;
     use crate::GetOptions;
     use crate::ObjectStore;
+    #[cfg(feature = "reqwest")]
+    use crate::ObjectStoreExt;
     use crate::aws::{AmazonS3, AmazonS3Builder};
     use crate::client::HttpClient;
     use crate::client::get::GetClient;
@@ -1072,6 +1090,8 @@ mod tests {
     use http::header::{AUTHORIZATION, CONTENT_LENGTH};
     use hyper::Request;
     use hyper::body::Incoming;
+    #[cfg(feature = "reqwest")]
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[cfg(feature = "reqwest")]
     #[tokio::test]
@@ -1477,6 +1497,96 @@ mod tests {
             .unwrap();
 
         crate::client::mock_server::assert_list_error_mapping(&mock, &store, STORE).await;
+        mock.shutdown().await;
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn test_s3_200_xml_error_handling() {
+        let mock = MockServer::new().await;
+        let retry = crate::RetryConfig {
+            backoff: crate::BackoffConfig {
+                init_backoff: std::time::Duration::from_millis(1),
+                ..Default::default()
+            },
+            max_retries: 2,
+            ..Default::default()
+        };
+        let store = AmazonS3Builder::new()
+            .with_endpoint(mock.url())
+            .with_bucket_name("test-bucket")
+            .with_region("us-east-1")
+            .with_allow_http(true)
+            .with_skip_signature(true)
+            .with_retry(retry)
+            .build()
+            .unwrap();
+        let (c, src, dst) = (&store.client, Path::from("src"), Path::from("dst"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let push_xml = |body: &'static str| {
+            let calls = Arc::clone(&calls);
+            mock.push_fn(move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Response::new(body.to_string())
+            });
+        };
+
+        // 1. complete_multipart: InternalError in <Key> succeeds in 1 request
+        push_xml(
+            "<CompleteMultipartUploadResult><Key>logs/InternalError.parquet</Key><ETag>\"e1\"</ETag></CompleteMultipartUploadResult>",
+        );
+        let key = Path::from("logs/InternalError.parquet");
+        let parts = vec![PartId {
+            content_id: "\"p1\"".into(),
+        }];
+        let res = c
+            .complete_multipart(&key, "u1", parts, CompleteMultipartMode::Overwrite)
+            .await
+            .unwrap();
+        assert_eq!(res.e_tag.as_deref(), Some("\"e1\""));
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
+
+        // 2. bulk_delete_request: per-object error in 1 request; top-level SlowDown retries
+        push_xml(
+            "<DeleteResult><Error><Key>a</Key><Code>InternalError</Code><Message>err</Message></Error></DeleteResult>",
+        );
+        let res = c.bulk_delete_request(vec![Path::from("a")]).await.unwrap();
+        assert!(
+            res[0]
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("InternalError")
+        );
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
+
+        push_xml("<Error><Code>SlowDown</Code></Error>");
+        push_xml("<DeleteResult><Deleted><Key>a</Key></Deleted></DeleteResult>");
+        let res = c.bulk_delete_request(vec![Path::from("a")]).await.unwrap();
+        assert_eq!(res[0].as_ref().unwrap(), &Path::from("a"));
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 2);
+
+        // 3. put_part (UploadPartCopy): 200 InternalError retries and succeeds
+        push_xml("<Error><Code>InternalError</Code></Error>");
+        push_xml("<CopyPartResult><ETag>\"p1\"</ETag></CopyPartResult>");
+        let part = c
+            .put_part(&dst, &"u1".into(), 0, PutPartPayload::Copy(&src))
+            .await
+            .unwrap();
+        assert!(part.content_id.contains("p1"));
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 2);
+
+        // 4. copy: whitespace-prefixed 200 InternalError retries; 200 AccessDenied fails immediately
+        push_xml(" \n\t <?xml version=\"1.0\"?><Error><Code>InternalError</Code></Error>");
+        push_xml("<CopyObjectResult><ETag>\"ok\"</ETag></CopyObjectResult>");
+        store.copy(&src, &dst).await.unwrap();
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 2);
+
+        push_xml("<Error><Code>AccessDenied</Code></Error>");
+        let err = store.copy(&src, &dst).await.unwrap_err();
+        assert!(err.to_string().contains("AccessDenied"), "{err}");
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
+
         mock.shutdown().await;
     }
 }
