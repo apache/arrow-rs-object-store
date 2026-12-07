@@ -766,10 +766,16 @@ impl S3Client {
             // so check the body for an embedded error here as well.
             // https://docs.aws.amazon.com/AmazonS3/latest/API/API_UploadPartCopy.html
             // https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
-            PutPartPayload::Copy(path) => request.retry_error_body(true).header(
-                "x-amz-copy-source",
-                &format!("{}/{}", self.config.bucket, encode_path(path)),
-            ),
+            //
+            // Like CopyObject, UploadPartCopy on directory buckets (S3 Express) must
+            // use IAM credentials rather than CreateSession credentials
+            PutPartPayload::Copy(path) => request
+                .retry_error_body(true)
+                .header(
+                    "x-amz-copy-source",
+                    &format!("{}/{}", self.config.bucket, encode_path(path)),
+                )
+                .with_session_creds(false),
         };
 
         if self
