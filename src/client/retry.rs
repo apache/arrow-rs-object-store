@@ -36,6 +36,37 @@ use web_time::{Duration, Instant};
 /// Provider operations may wrap this error in [`crate::Error`]. Callers that
 /// need the response status or body can find it by walking the error source
 /// chain and downcasting to `RetryError`.
+///
+/// # Example
+///
+/// Find the `RetryError`, if any, behind an [`Error`](crate::Error):
+///
+/// ```
+/// use object_store::RetryError;
+/// use std::error::Error;
+///
+/// /// Returns the first `RetryError` in the source chain
+/// fn find_retry_error(error: &object_store::Error) -> Option<&RetryError> {
+///     let mut current: &(dyn Error + 'static) = error;
+///     loop {
+///         if let Some(retry_error) = current.downcast_ref::<RetryError>() {
+///             return Some(retry_error);
+///         }
+///         current = current.source()?;
+///     }
+/// }
+///
+/// /// Returns true if the request failed with HTTP 429 or an S3 `SlowDown` response
+/// fn is_throttled(error: &object_store::Error) -> bool {
+///     let Some(retry_error) = find_retry_error(error) else {
+///         return false;
+///     };
+///     // The status and body of the final response, if one was received
+///     let status = retry_error.status().map(|status| status.as_u16());
+///     let body = retry_error.body().unwrap_or_default();
+///     status == Some(429) || (status == Some(503) && body.contains("<Code>SlowDown</Code>"))
+/// }
+/// ```
 #[derive(Debug)]
 pub struct RetryError(Box<RetryErrorImpl>);
 
