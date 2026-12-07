@@ -33,10 +33,12 @@ use crate::{
     WriteMultipart,
 };
 use bytes::Bytes;
+use flate2::{Compression, write::GzEncoder};
 use futures_util::stream::FuturesUnordered;
 use futures_util::{StreamExt, TryStreamExt};
 use rand::{RngExt, rng};
 use std::collections::HashSet;
+use std::io::Write;
 use std::slice;
 
 pub(crate) async fn flatten_list_stream(
@@ -456,12 +458,11 @@ pub async fn put_get_delete_list(storage: &DynObjectStore) {
 
 /// Tests the ability to read and write [`Attributes`]
 pub async fn put_get_attributes(integration: &dyn ObjectStore) {
-    // A gzip member containing "foo". Keep the stored encoding on GET so its
-    // metadata can be checked even on backends that support transcoding.
-    let payload: &[u8] = &[
-        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x4b, 0xcb, 0xcf, 0x07, 0x00,
-        0x21, 0x65, 0x73, 0x8c, 0x03, 0x00, 0x00, 0x00,
-    ];
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(b"foo").unwrap();
+    let payload = PutPayload::from(encoder.finish().unwrap());
+
+    // Preserve the stored Content-Encoding on backends that support transcoding.
     let attributes = Attributes::from_iter([
         (Attribute::CacheControl, "max-age=604800, no-transform"),
         (
@@ -480,7 +481,7 @@ pub async fn put_get_attributes(integration: &dyn ObjectStore) {
 
     let path = Path::from("attributes");
     let opts = attributes.clone().into();
-    match integration.put_opts(&path, payload.into(), opts).await {
+    match integration.put_opts(&path, payload.clone(), opts).await {
         Ok(_) => {
             let r = integration.get(&path).await.unwrap();
             assert_eq!(r.attributes, attributes);
@@ -492,7 +493,7 @@ pub async fn put_get_attributes(integration: &dyn ObjectStore) {
     let opts = attributes.clone().into();
     match integration.put_multipart_opts(&path, opts).await {
         Ok(mut w) => {
-            w.put_part(payload.into()).await.unwrap();
+            w.put_part(payload).await.unwrap();
             w.complete().await.unwrap();
 
             let r = integration.get(&path).await.unwrap();
