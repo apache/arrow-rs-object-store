@@ -277,6 +277,28 @@ struct XmlError {
     code: Option<String>,
 }
 
+/// Classifies the body of an HTTP 200 response from S3, which may contain an
+/// error rather than a result.
+///
+/// Only a document whose root element is `<Error>` is treated as an error.
+/// An `<Error>` nested in a result, such as the per-key errors in a
+/// `<DeleteResult>`, is left for the caller to handle.
+///
+/// AWS documents this behavior for the following operations:
+///
+/// * [CopyObject]: "A `200 OK` response can contain either a success or an
+///   error", for example when throttled during a cross-region copy
+/// * [CompleteMultipartUpload]: "A request could fail after the initial
+///   `200 OK` response has been sent".
+/// * [DeleteObjects]: "This example shows how Amazon S3 responds to a request
+///   that includes a malformed XML document", where the sample response is
+///   `200 OK` with an `<Error>` body
+///
+/// The documentation does not explicitly list which error codes are returned this way.
+///
+/// [CopyObject]: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
+/// [CompleteMultipartUpload]: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
+/// [DeleteObjects]: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
 fn parse_xml_error_body(response_body: &str) -> ResponseBodyError {
     use quick_xml::Reader;
     use quick_xml::de::DeError;
@@ -424,7 +446,12 @@ impl RetryableRequest {
                         // CompleteMultipartUpload, DeleteObjects), an HTTP 200 response may
                         // contain an XML `<Error>` body. Retry transient error codes as if they
                         // were 5xx responses, and fail immediately on non-retryable error codes.
-                        // More info here: https://repost.aws/knowledge-center/s3-resolve-200-internalerror
+                        //
+                        // More info here:
+                        // - https://repost.aws/knowledge-center/s3-resolve-200-internalerror
+                        // - https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
+                        // - https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
+                        // - https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
                         if !self.retry_error_body {
                             return Ok(r);
                         }

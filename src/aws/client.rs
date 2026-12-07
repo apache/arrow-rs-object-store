@@ -603,6 +603,10 @@ impl S3Client {
             .body(body)
             .with_aws_sigv4(authorizer, Some(digest))?
             .retryable(&self.config.retry_config)
+            // DeleteObjects can return `200 OK` with a top-level `<Error>` body
+            // (the documentation has a `MalformedXML` example). Per-key errors
+            // are nested in `<DeleteResult>` and are handled below.
+            // https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
             .retry_error_body(true)
             .send()
             .await
@@ -690,6 +694,9 @@ impl S3Client {
 
         self.request(Method::PUT, to)
             .idempotent(true)
+            // "If the error occurs during the copy operation, the error
+            // response is embedded in the `200 OK` response."
+            // https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
             .retry_error_body(true)
             .header(&COPY_SOURCE_HEADER, &source)
             .headers(self.config.encryption_headers.clone().into())
@@ -757,6 +764,11 @@ impl S3Client {
 
         request = match data {
             PutPartPayload::Part(payload) => request.with_payload(payload)?,
+            // The UploadPartCopy documentation does not explicitly mention errors in a
+            // `200 OK` response, but the ones for CopyObject do
+            // so check the body for an embedded error here as well.
+            // https://docs.aws.amazon.com/AmazonS3/latest/API/API_UploadPartCopy.html
+            // https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
             PutPartPayload::Copy(path) => request.retry_error_body(true).header(
                 "x-amz-copy-source",
                 &format!("{}/{}", self.config.bucket, encode_path(path)),
@@ -873,6 +885,10 @@ impl S3Client {
         let response = request
             .retryable(&self.config.retry_config)
             .idempotent(true)
+            // "A request could fail after the initial `200 OK` response has
+            // been sent. This means that a `200 OK` response can contain
+            // either a success or an error."
+            // https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
             .retry_error_body(true)
             .send()
             .await
