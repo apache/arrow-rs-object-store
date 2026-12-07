@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::aws::checksum::{MD5_AVAILABLE, md5_base64};
 use crate::aws::client::{S3Client, S3Config};
 use crate::aws::credential::{
     EKSPodCredentialProvider, InstanceCredentialProvider, SessionProvider, TaskCredentialProvider,
@@ -31,7 +32,6 @@ use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use http::header::{HeaderMap, HeaderValue};
 use itertools::Itertools;
-use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -451,6 +451,7 @@ pub enum AmazonS3ConfigKey {
     /// single-object `DELETE /key` requests instead of the bulk `DeleteObjects`
     /// API (`POST /?delete`). Use this for S3-compatible providers that do not
     /// implement `DeleteObjects` (e.g. Alibaba Cloud OSS).
+    /// Without MD5 support, single-object delete is always used.
     ///
     /// Supported keys:
     /// - `aws_disable_bulk_delete`
@@ -1124,6 +1125,7 @@ impl AmazonS3Builder {
     /// `true` restores the single-object delete behaviour that works against
     /// every S3-compatible provider, at the cost of throughput when deleting
     /// many objects via [`delete_stream`](crate::ObjectStore::delete_stream).
+    /// Single-object delete is always used without MD5 support.
     pub fn with_disable_bulk_delete(mut self, disable: bool) -> Self {
         self.disable_bulk_delete = disable.into();
         self
@@ -1149,6 +1151,8 @@ impl AmazonS3Builder {
 
     /// Use SSE-C for server side encryption.
     /// Must pass the *base64-encoded* 256-bit customer encryption key.
+    /// [`Self::build`] returns an error without MD5 support. The `aws-base` and
+    /// `aws` features enable MD5 support.
     pub fn with_ssec_encryption(mut self, customer_key_base64: impl Into<String>) -> Self {
         self.encryption_type = Some(ConfigValue::Parsed(S3EncryptionType::SseC));
         self.encryption_customer_key_base64 = customer_key_base64.into().into();
@@ -1580,6 +1584,13 @@ impl S3EncryptionHeaders {
                 }
             }
             S3EncryptionType::SseC => {
+                if !MD5_AVAILABLE {
+                    return Err(crate::Error::NotSupported {
+                        source: "SSE-C requires MD5 support, which the aws-base feature enables"
+                            .into(),
+                    });
+                }
+
                 headers.insert(
                     "x-amz-server-side-encryption-customer-algorithm",
                     HeaderValue::from_static("AES256"),
@@ -1601,9 +1612,7 @@ impl S3EncryptionHeaders {
                             source: Box::new(err),
                         }
                     })?;
-                    let mut hasher = Md5::new();
-                    hasher.update(decoded_key);
-                    let md5 = BASE64_STANDARD.encode(hasher.finalize());
+                    let md5 = md5_base64(&decoded_key)?;
                     let mut md5_header_value: HeaderValue =
                         md5.try_into()
                             .map_err(|err| Error::InvalidEncryptionHeader {
@@ -1641,6 +1650,21 @@ impl From<S3EncryptionHeaders> for HeaderMap {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[cfg(all(feature = "reqwest", not(feature = "md-5")))]
+    #[test]
+    fn s3_ssec_requires_md5() {
+        let err = AmazonS3Builder::new()
+            .with_bucket_name("bucket")
+            .with_ssec_encryption("customer-key")
+            .build()
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::Error::NotSupported { source }
+                if source.to_string() == "SSE-C requires MD5 support, which the aws-base feature enables"
+        ));
+    }
 
     #[test]
     fn s3_test_config_from_map() {

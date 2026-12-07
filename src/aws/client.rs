@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::aws::builder::S3EncryptionHeaders;
-use crate::aws::checksum::Checksum;
+use crate::aws::checksum::{Checksum, md5_base64};
 use crate::aws::credential::{AwsCredential, CredentialExt};
 use crate::aws::{
     AwsAuthorizer, AwsCredentialProvider, COPY_SOURCE_HEADER, S3ConditionalPut, S3CopyIfNotExists,
@@ -52,7 +52,6 @@ use http::header::{
 };
 use http::{HeaderMap, HeaderName, Method};
 use itertools::Itertools;
-use md5::{Digest, Md5};
 use percent_encoding::{PercentEncode, utf8_percent_encode};
 use quick_xml::events::{self as xml_events};
 use serde::{Deserialize, Serialize};
@@ -594,9 +593,7 @@ impl S3Client {
         // https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
         // >   "The Content-MD5 request header is required for all Multi-Object Delete requests"
         // Some platforms, like MinIO, enforce this requirement and fail requests without the header.
-        let mut hasher = Md5::new();
-        hasher.update(&body);
-        builder = builder.header("Content-MD5", BASE64_STANDARD.encode(hasher.finalize()));
+        builder = builder.header("Content-MD5", md5_base64(&body)?);
 
         let response = builder
             .header(CONTENT_TYPE, "application/xml")
@@ -1219,7 +1216,7 @@ mod tests {
         mock.shutdown().await;
     }
 
-    #[cfg(feature = "reqwest")]
+    #[cfg(all(feature = "reqwest", feature = "md-5"))]
     #[tokio::test]
     async fn test_default_headers_signed_bulk_delete() {
         let mock = MockServer::new().await;
@@ -1245,8 +1242,10 @@ mod tests {
     /// connection just resets and the S3 retry logic can still surface an `Ok`
     /// result), so assertions placed inside the closure are silently ignored.
     /// We capture into shared state and assert in the test body instead.
+    #[cfg(feature = "reqwest")]
     type CapturedRequest = (Method, String, Option<String>);
 
+    #[cfg(feature = "reqwest")]
     fn capture(captured: &Arc<std::sync::Mutex<Vec<CapturedRequest>>>, req: &Request<Incoming>) {
         captured.lock().unwrap().push((
             req.method().clone(),
@@ -1258,6 +1257,7 @@ mod tests {
     /// Build an `AmazonS3` via the public builder so that `bucket_endpoint`
     /// is computed by the library from the addressing-style option — i.e.
     /// the option under test actually drives the URL the client emits.
+    #[cfg(feature = "reqwest")]
     fn make_store(mock: &MockServer, virtual_hosted: bool, disable_bulk_delete: bool) -> AmazonS3 {
         AmazonS3Builder::new()
             .with_endpoint(mock.url())
@@ -1271,6 +1271,7 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(all(feature = "reqwest", feature = "md-5"))]
     #[tokio::test]
     async fn test_delete_default() {
         // Default: path-style + bulk delete enabled.
@@ -1300,6 +1301,31 @@ mod tests {
         mock.shutdown().await;
     }
 
+    #[cfg(all(feature = "reqwest", not(feature = "md-5")))]
+    #[tokio::test]
+    async fn test_delete_default_without_md5() {
+        let mock = MockServer::new().await;
+        let captured: Arc<std::sync::Mutex<Vec<CapturedRequest>>> = Default::default();
+        let c = Arc::clone(&captured);
+        mock.push_fn(move |req| {
+            capture(&c, &req);
+            Response::builder().status(204).body(String::new()).unwrap()
+        });
+
+        let store = make_store(&mock, false, false);
+        let locations = futures_util::stream::iter(vec![Ok(Path::from("foo"))]).boxed();
+        let deleted: Vec<_> = store.delete_stream(locations).try_collect().await.unwrap();
+        assert_eq!(deleted, vec![Path::from("foo")]);
+
+        let captured = captured.lock().unwrap().clone();
+        assert_eq!(
+            captured,
+            vec![(Method::DELETE, "/test-bucket/foo".into(), None)]
+        );
+        mock.shutdown().await;
+    }
+
+    #[cfg(feature = "reqwest")]
     #[tokio::test]
     async fn test_delete_default_with_disable_bulk() {
         // Path-style + bulk delete disabled.
@@ -1336,6 +1362,7 @@ mod tests {
         mock.shutdown().await;
     }
 
+    #[cfg(all(feature = "reqwest", feature = "md-5"))]
     #[tokio::test]
     async fn test_delete_virtual_hosted() {
         // Virtual-hosted style + bulk delete enabled.
@@ -1366,6 +1393,7 @@ mod tests {
         mock.shutdown().await;
     }
 
+    #[cfg(feature = "reqwest")]
     #[tokio::test]
     async fn test_delete_virtual_hosted_with_disable_bulk() {
         // Virtual-hosted style + bulk delete disabled.
