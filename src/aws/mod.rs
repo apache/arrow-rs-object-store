@@ -726,6 +726,7 @@ impl MultipartStore for AmazonS3 {
         self.client
             .request(Method::DELETE, path)
             .query(&[("uploadId", id)])
+            .idempotent(true)
             .send()
             .await?;
         Ok(())
@@ -821,6 +822,44 @@ mod tests {
         async fn retry(&self, _: crate::retry::RetryContext) -> bool {
             self.0.fetch_add(1, Ordering::SeqCst) == 0
         }
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn abort_multipart_is_retried_after_timeout() {
+        let mock = MockServer::new().await;
+        let store = AmazonS3Builder::new()
+            .with_bucket_name("bucket")
+            .with_region("us-east-1")
+            .with_endpoint(mock.url())
+            .with_skip_signature(true)
+            .with_client_options(
+                ClientOptions::new()
+                    .with_allow_http(true)
+                    .with_timeout(Duration::from_millis(100)),
+            )
+            .with_retry(crate::RetryConfig {
+                max_retries: 1,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+
+        mock.push_async_fn(|_| std::future::pending());
+        mock.push_fn(|req| {
+            assert_eq!(req.method(), Method::DELETE);
+            assert_eq!(req.uri().query(), Some("uploadId=upload-1"));
+            Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .body(String::new())
+                .unwrap()
+        });
+
+        store
+            .abort_multipart(&Path::from("file"), &"upload-1".to_string())
+            .await
+            .unwrap();
+        mock.shutdown().await;
     }
 
     #[cfg(feature = "reqwest")]
