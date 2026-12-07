@@ -32,9 +32,8 @@ use chrono::{DateTime, Utc};
 use futures_util::TryFutureExt;
 use http::{HeaderMap, Method};
 use itertools::Itertools;
-use percent_encoding::{percent_decode_str, percent_encode, utf8_percent_encode};
+use percent_encoding::utf8_percent_encode;
 use serde::Deserialize;
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::File;
@@ -735,20 +734,6 @@ impl TokenProvider for AuthorizedUserCredentials {
     }
 }
 
-/// Normalize a URL path for the GCS V4 canonical request, percent-encoding each segment with
-/// [`STRICT_ENCODE_SET`] without double-encoding existing `%XX` escapes (and preserving `%2F`
-/// inside segments by splitting on `/` first).
-///
-/// <https://cloud.google.com/storage/docs/authentication/canonical-requests#about-resource-path>
-fn canonicalize_path(path: &str) -> String {
-    path.split('/')
-        .map(|segment| {
-            let decoded: Cow<'_, [u8]> = percent_decode_str(segment).into();
-            percent_encode(&decoded, &STRICT_ENCODE_SET).to_string()
-        })
-        .join("/")
-}
-
 /// Normalize a header value for the canonical request: trim leading/trailing whitespace and
 /// collapse runs of internal whitespace to a single space, as required by the canonical request
 /// specification.
@@ -855,7 +840,12 @@ impl GCSAuthorizer {
     /// <https://cloud.google.com/storage/docs/authentication/canonical-requests>
     fn canonicalize_request(url: &Url, method: &Method, headers: &HeaderMap) -> String {
         let verb = method.as_str();
-        let path = canonicalize_path(url.path());
+        // The resource path must be percent-encoded with `STRICT_PATH_ENCODE_SET`.
+        // `GoogleCloudStorageConfig::path_url` already encodes it that way, and signing the
+        // path exactly as it appears in the URL keeps the signature and the request in sync.
+        //
+        // <https://cloud.google.com/storage/docs/authentication/canonical-requests#about-resource-path>
+        let path = url.path();
         let query = Self::canonicalize_query(url);
         let (canonical_headers, signed_headers) = Self::canonicalize_headers(headers);
 
@@ -1340,10 +1330,22 @@ x-goog-meta-reviewer:jane,john"
         let canonical = GCSAuthorizer::canonicalize_request(&url, &Method::PUT, &headers);
         assert!(canonical.starts_with("PUT\n/bucket/a%20b/100%25.bin\n"));
 
-        // Preserves existing %XX escapes (including %2F) while encoding unencoded sub-delims.
-        assert_eq!(
-            canonicalize_path("/bucket/a/b%2Fc/run=1/k:v@x"),
-            "/bucket/a/b%2Fc/run%3D1/k%3Av%40x"
-        );
+        // Characters that `Url::parse` would otherwise leave unencoded, or treat as the start of
+        // the query (`?`) or fragment (`#`), are encoded by `path_url`, so the URL path is
+        // already in canonical form and is signed as is.
+        for (raw, expected) in [
+            ("run=1/k:v@x", "/bucket/run%3D1/k%3Av%40x"),
+            ("a?b#c/d&e+f", "/bucket/a%3Fb%23c/d%26e%2Bf"),
+            ("a%2Fb/~-_.", "/bucket/a%252Fb/~-_."),
+            ("é/(1)!*'", "/bucket/%C3%A9/%281%29%21%2A%27"),
+        ] {
+            let path = crate::path::Path::parse(raw).unwrap();
+            let url = Url::parse(&config.path_url(&path)).unwrap();
+            assert_eq!(url.path(), expected);
+            assert_eq!(url.query(), None);
+            assert_eq!(url.fragment(), None);
+            let canonical = GCSAuthorizer::canonicalize_request(&url, &Method::PUT, &headers);
+            assert!(canonical.starts_with(&format!("PUT\n{expected}\n")));
+        }
     }
 }
