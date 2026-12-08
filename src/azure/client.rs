@@ -18,6 +18,10 @@
 use super::credential::AzureCredential;
 use crate::azure::credential::*;
 use crate::azure::{AzureCredentialProvider, STORE};
+use crate::client::batch::{
+    InvalidMultipartResponse, parse_multipart_body_fields, parse_multipart_response_boundary,
+    serialize_end_marker, serialize_part_request,
+};
 use crate::client::builder::HttpRequestBuilder;
 use crate::client::get::GetClient;
 use crate::client::header::{HeaderConfig, get_put_result};
@@ -25,8 +29,8 @@ use crate::client::list::ListClient;
 use crate::client::retry::{RetryContext, RetryExt};
 use crate::client::token::{TemporaryToken, TokenCache};
 use crate::client::{
-    CryptoProvider, DigestAlgorithm, GetOptionsExt, HttpClient, HttpError, HttpRequest,
-    HttpResponse, crypto_provider,
+    CryptoProvider, DigestAlgorithm, GetOptionsExt, HttpClient, HttpError, HttpResponse,
+    crypto_provider,
 };
 use crate::list::{PaginatedListOptions, PaginatedListResult};
 use crate::multipart::PartId;
@@ -42,7 +46,7 @@ use bytes::{Buf, Bytes};
 use chrono::{DateTime, Utc};
 use http::{
     HeaderName, Method,
-    header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue, IF_MATCH, IF_NONE_MATCH},
+    header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, IF_MATCH, IF_NONE_MATCH},
 };
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
@@ -447,167 +451,23 @@ impl PutRequest<'_> {
     }
 }
 
-#[inline]
-fn extend(dst: &mut Vec<u8>, data: &[u8]) {
-    dst.extend_from_slice(data);
-}
-
-// Write header names as title case. The header name is assumed to be ASCII.
-// We need it because Azure is not always treating headers as case insensitive.
-fn title_case(dst: &mut Vec<u8>, name: &[u8]) {
-    dst.reserve(name.len());
-
-    // Ensure first character is uppercased
-    let mut prev = b'-';
-    for &(mut c) in name {
-        if prev == b'-' {
-            c.make_ascii_uppercase();
-        }
-        dst.push(c);
-        prev = c;
-    }
-}
-
-fn write_headers(headers: &HeaderMap, dst: &mut Vec<u8>) {
-    for (name, value) in headers {
-        // We need special case handling here otherwise Azure returns 400
-        // due to `Content-Id` instead of `Content-ID`
-        if name == "content-id" {
-            extend(dst, b"Content-ID");
-        } else {
-            title_case(dst, name.as_str().as_bytes());
-        }
-        extend(dst, b": ");
-        extend(dst, value.as_bytes());
-        extend(dst, b"\r\n");
-    }
-}
-
-// https://docs.oasis-open.org/odata/odata/v4.0/errata02/os/complete/part1-protocol/odata-v4.0-errata02-os-part1-protocol-complete.html#_Toc406398359
-fn serialize_part_delete_request(
-    dst: &mut Vec<u8>,
-    boundary: &str,
-    idx: usize,
-    request: HttpRequest,
-    relative_url: String,
-) {
-    // Encode start marker for part
-    extend(dst, b"--");
-    extend(dst, boundary.as_bytes());
-    extend(dst, b"\r\n");
-
-    // Encode part headers
-    let mut part_headers = HeaderMap::new();
-    part_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/http"));
-    part_headers.insert(
-        "Content-Transfer-Encoding",
-        HeaderValue::from_static("binary"),
-    );
-    // Azure returns 400 if we send `Content-Id` instead of `Content-ID`
-    part_headers.insert("Content-ID", HeaderValue::from(idx));
-    write_headers(&part_headers, dst);
-    extend(dst, b"\r\n");
-
-    // Encode the subrequest request-line
-    extend(dst, b"DELETE ");
-    extend(dst, format!("/{relative_url} ").as_bytes());
-    extend(dst, b"HTTP/1.1");
-    extend(dst, b"\r\n");
-
-    // Encode subrequest headers
-    write_headers(request.headers(), dst);
-    extend(dst, b"\r\n");
-    extend(dst, b"\r\n");
-}
-
-fn parse_multipart_response_boundary(response: &HttpResponse) -> Result<String> {
-    let invalid_response = |msg: &str| Error::InvalidBulkDeleteResponse {
-        reason: msg.to_string(),
-    };
-
-    let content_type = response
-        .headers()
-        .get(CONTENT_TYPE)
-        .ok_or_else(|| invalid_response("missing Content-Type"))?;
-
-    let boundary = content_type
-        .as_ref()
-        .strip_prefix(b"multipart/mixed; boundary=")
-        .ok_or_else(|| invalid_response("invalid Content-Type value"))?
-        .to_vec();
-
-    let boundary =
-        String::from_utf8(boundary).map_err(|_| invalid_response("invalid multipart boundary"))?;
-
-    Ok(boundary)
-}
-
 fn invalid_response(msg: &str) -> Error {
     Error::InvalidBulkDeleteResponse {
         reason: msg.to_string(),
     }
 }
 
-#[derive(Debug)]
-struct MultipartField {
-    headers: HeaderMap,
-    content: Bytes,
-}
-
-fn parse_multipart_body_fields(body: Bytes, boundary: &[u8]) -> Result<Vec<MultipartField>> {
-    let start_marker = [b"--", boundary, b"\r\n"].concat();
-    let next_marker = &start_marker[..start_marker.len() - 2];
-    let end_marker = [b"--", boundary, b"--\r\n"].concat();
-
-    // There should be at most 256 responses per batch
-    let mut fields = Vec::with_capacity(256);
-    let mut remaining: &[u8] = body.as_ref();
-    loop {
-        remaining = remaining
-            .strip_prefix(start_marker.as_slice())
-            .ok_or_else(|| invalid_response("missing start marker for field"))?;
-
-        // The documentation only mentions two headers for fields, we leave some extra margin
-        let mut scratch = [httparse::EMPTY_HEADER; 10];
-        let mut headers = HeaderMap::new();
-        match httparse::parse_headers(remaining, &mut scratch) {
-            Ok(httparse::Status::Complete((pos, headers_slice))) => {
-                remaining = &remaining[pos..];
-                for header in headers_slice {
-                    headers.insert(
-                        HeaderName::from_bytes(header.name.as_bytes()).expect("valid"),
-                        HeaderValue::from_bytes(header.value).expect("valid"),
-                    );
-                }
-            }
-            _ => return Err(invalid_response("unable to parse field headers").into()),
-        };
-
-        let next_pos = remaining
-            .windows(next_marker.len())
-            .position(|window| window == next_marker)
-            .ok_or_else(|| invalid_response("early EOF while seeking to next boundary"))?;
-
-        fields.push(MultipartField {
-            headers,
-            content: body.slice_ref(&remaining[..next_pos]),
-        });
-
-        remaining = &remaining[next_pos..];
-
-        // Support missing final CRLF
-        if remaining == end_marker || remaining == &end_marker[..end_marker.len() - 2] {
-            break;
-        }
+impl From<InvalidMultipartResponse> for Error {
+    fn from(err: InvalidMultipartResponse) -> Self {
+        invalid_response(err.0)
     }
-    Ok(fields)
 }
 
 async fn parse_blob_batch_delete_body(
     batch_body: Bytes,
     boundary: String,
     paths: &[Path],
-) -> Result<Vec<Result<Path>>> {
+) -> Result<Vec<Result<Path>>, Error> {
     let mut results: Vec<Result<Path>> = paths.iter().cloned().map(Ok).collect();
 
     for field in parse_multipart_body_fields(batch_body, boundary.as_bytes())? {
@@ -626,7 +486,7 @@ async fn parse_blob_batch_delete_body(
         let mut part_response = httparse::Response::new(&mut headers);
         match part_response.parse(&field.content) {
             Ok(httparse::Status::Complete(_)) => {}
-            _ => return Err(invalid_response("unable to parse response").into()),
+            _ => return Err(invalid_response("unable to parse response")),
         };
 
         match (id, part_response.code) {
@@ -654,10 +514,9 @@ async fn parse_blob_batch_delete_body(
                 return Err(Error::BulkDeleteRequestInvalidInput {
                     code: code.to_string(),
                     reason: part_response.reason.unwrap_or_default().to_string(),
-                }
-                .into());
+                });
             }
-            _ => return Err(invalid_response("missing part response status code").into()),
+            _ => return Err(invalid_response("missing part response status code")),
         }
     }
 
@@ -874,14 +733,18 @@ impl AzureClient {
             // Url for part requests must be relative and without base
             let relative_url = self.config.service.make_relative(&url).unwrap();
 
-            serialize_part_delete_request(&mut body_bytes, boundary, idx, request, relative_url)
+            // https://docs.oasis-open.org/odata/odata/v4.0/errata02/os/complete/part1-protocol/odata-v4.0-errata02-os-part1-protocol-complete.html#_Toc406398359
+            serialize_part_request(
+                &mut body_bytes,
+                boundary,
+                HeaderValue::from(idx),
+                "DELETE",
+                &format!("/{relative_url}"),
+                request.headers(),
+            )
         }
 
-        // Encode end marker
-        extend(&mut body_bytes, b"--");
-        extend(&mut body_bytes, boundary.as_bytes());
-        extend(&mut body_bytes, b"--");
-        extend(&mut body_bytes, b"\r\n");
+        serialize_end_marker(&mut body_bytes, boundary);
         Ok(body_bytes)
     }
 
@@ -919,7 +782,7 @@ impl AzureClient {
             .await
             .map_err(|source| Error::BulkDeleteRequest { source })?;
 
-        let boundary = parse_multipart_response_boundary(&batch_response)?;
+        let boundary = parse_multipart_response_boundary(&batch_response).map_err(Error::from)?;
 
         let batch_body = batch_response
             .into_body()

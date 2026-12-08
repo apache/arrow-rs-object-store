@@ -1066,6 +1066,7 @@ mod tests {
             retry_config: RetryConfig::default(),
             client_options: ClientOptions::default(),
             skip_signature: false,
+            disable_bulk_delete: false,
         };
         let client =
             GoogleCloudStorageClient::new(config, HttpClient::new(UnusedHttpService)).unwrap();
@@ -1111,6 +1112,7 @@ mod tests {
             retry_config: RetryConfig::default(),
             client_options: ClientOptions::default(),
             skip_signature: false,
+            disable_bulk_delete: false,
         };
         let client =
             GoogleCloudStorageClient::new(config, HttpClient::new(UnusedHttpService)).unwrap();
@@ -1230,6 +1232,7 @@ x-goog-meta-reviewer:jane,john"
             retry_config: RetryConfig::default(),
             client_options: ClientOptions::default(),
             skip_signature: false,
+            disable_bulk_delete: false,
         };
 
         let path = crate::path::Path::from("data/year=2026/month=12/day=03/file.parquet");
@@ -1319,6 +1322,7 @@ x-goog-meta-reviewer:jane,john"
             retry_config: RetryConfig::default(),
             client_options: ClientOptions::default(),
             skip_signature: false,
+            disable_bulk_delete: false,
         };
 
         let path = crate::path::Path::parse("a b/100%.bin").unwrap();
