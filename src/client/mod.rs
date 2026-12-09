@@ -48,6 +48,9 @@ pub(crate) mod header;
 #[cfg(any(feature = "aws-core", feature = "gcp-base"))]
 pub(crate) mod s3;
 
+#[cfg(any(feature = "azure-base", feature = "gcp-base"))]
+pub(crate) mod batch;
+
 pub(crate) mod builder;
 mod http;
 
