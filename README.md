@@ -115,6 +115,6 @@ Planned Release Schedule
 
 | Approximate Date | Version  | Notes                          | Ticket                                                             |
 |------------------|----------|--------------------------------|:-------------------------------------------------------------------|
-| Sep 2026         | `0.14.2` | Minor, NO breaking API changes | [#832](https://github.com/apache/arrow-rs-object-store/issues/832) |
-| Oct 2026         | `0.14.3` | Minor, NO breaking API changes | [#833](https://github.com/apache/arrow-rs-object-store/issues/833) |
+| Dec 2026         | `0.14.3` | Minor, NO breaking API changes | [#833](https://github.com/apache/arrow-rs-object-store/issues/833) |
+| Feb 2027         | `0.14.4` | Minor, NO breaking API changes | [#947](https://github.com/apache/arrow-rs-object-store/issues/947) |
 | TBD              | `0.15.0` | Major, breaking API changes    | [#762](https://github.com/apache/arrow-rs-object-store/issues/762) |
