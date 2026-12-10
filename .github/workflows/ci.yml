@@ -63,6 +63,20 @@ jobs:
             exit 1
           fi
           echo "✅ *-base features do not enable reqwest"
+      - name: Verify S3 feature dependencies on MD5
+        # Keep `aws-core` free of MD5 dependencies so S3 can be used in
+        # FIPS-compliant builds that prohibit the use of MD5.
+        run: |
+          core=$(cargo tree --no-default-features --features aws-core --edges normal --prefix none -f '{p}')
+          if printf '%s\n' "$core" | grep -E '^(md-5|md5|md5-asm) v'; then
+            echo "❌ aws-core pulled in an MD5 crate"
+            exit 1
+          fi
+          base=$(cargo tree --no-default-features --features aws-base --edges normal --prefix none -f '{p}')
+          if ! printf '%s\n' "$base" | grep -q '^md-5 v'; then
+            echo "❌ aws-base must enable md-5"
+            exit 1
+          fi
       - name: Check ring build does not pull aws-lc-rs
         # A `ring` build (with a non-aws-lc-rs reqwest TLS backend) must be free
         # of aws-lc-rs entirely, so users can opt out of it on every target.
@@ -108,6 +122,8 @@ jobs:
         run: cargo clippy --features http -- -D warnings
       - name: Run clippy with aws-base feature
         run: cargo clippy --no-default-features --features aws-base -- -D warnings
+      - name: Run clippy with aws-core feature
+        run: cargo clippy --no-default-features --features aws-core -- -D warnings
       - name: Run clippy with azure-base feature
         run: cargo clippy --no-default-features --features azure-base -- -D warnings
       - name: Run clippy with gcp-base feature
@@ -208,11 +224,24 @@ jobs:
           aws --endpoint-url=http://localhost:4566 s3 mb s3://test-bucket-for-spawn
           aws --endpoint-url=http://localhost:4566 s3 mb s3://test-bucket-for-checksum
           aws --endpoint-url=http://localhost:4566 s3 mb s3://test-bucket-for-copy-if-not-exists
+          aws --endpoint-url=http://localhost:4566 s3 mb s3://test-bucket-for-signing
           aws --endpoint-url=http://localhost:4566 s3api create-bucket --bucket test-object-lock --object-lock-enabled-for-bucket
 
           KMS_KEY=$(aws --endpoint-url=http://localhost:4566 kms create-key --description "test key")
           AWS_SSE_KMS_KEY_ID=$(jq -r .KeyMetadata.KeyId <<< "$KMS_KEY")
           echo "AWS_SSE_KMS_KEY_ID=$AWS_SSE_KMS_KEY_ID" >> $GITHUB_ENV
+
+      # RustFS validates SigV4 (LocalStack does not), so it backs the presigned-URL
+      # signature-enforcement tests below.
+      - name: Setup RustFS (SigV4-validating S3)
+        run: |
+          RUSTFS_CONTAINER=$(docker run -d -p 9000:9000 \
+            -e RUSTFS_ACCESS_KEY=rustfs -e RUSTFS_SECRET_KEY=rustfs123 \
+            -e RUSTFS_CONSOLE_ENABLE=false rustfs/rustfs:1.0.0)
+          echo "RUSTFS_CONTAINER=$RUSTFS_CONTAINER" >> $GITHUB_ENV
+          for _ in $(seq 1 30); do curl -fsS http://localhost:9000/health/ready && break; sleep 1; done
+          AWS_ACCESS_KEY_ID=rustfs AWS_SECRET_ACCESS_KEY=rustfs123 \
+            aws --endpoint-url=http://localhost:9000 s3 mb s3://test-bucket-for-signing
 
       - name: Configure Azurite (Azure emulation)
         # the magical connection string is from
@@ -239,6 +268,20 @@ jobs:
           AWS_CONDITIONAL_PUT: etag
           AWS_COPY_IF_NOT_EXISTS: multipart
 
+      # These tests assert the backend REJECTS a tampered signature, an expired URL, or an
+      # altered signed header, so they need a backend that validates SigV4 and are gated behind
+      # TEST_S3_SIGNATURE_ENFORCEMENT (skipped against LocalStack elsewhere). Run them against
+      # RustFS. `env -u` drops the job-wide SSE-KMS settings, whose LocalStack key RustFS does not
+      # have; the tests only need a plain authenticated round trip.
+      - name: Run presigned-URL signature-enforcement tests (RustFS)
+        run: env -u AWS_SERVER_SIDE_ENCRYPTION -u AWS_SSE_KMS_KEY_ID cargo test --lib --features=aws aws::tests::signed_url
+        env:
+          TEST_S3_SIGNATURE_ENFORCEMENT: 1
+          AWS_ENDPOINT: http://localhost:9000
+          AWS_ACCESS_KEY_ID: rustfs
+          AWS_SECRET_ACCESS_KEY: rustfs123
+          AWS_BUCKET: test-bucket-for-signing
+
       # Exercise the `ring` crypto provider at runtime (the other jobs only
       # compile it)
       #
@@ -250,6 +293,9 @@ jobs:
       - name: Run object_store tests with ring crypto provider
         run: env -u TEST_INTEGRATION cargo test --lib --tests --no-default-features --features fs,aws-base,azure-base,gcp-base,http-base,reqwest,reqwest/native-tls,ring
 
+      - name: Run S3 unit tests without MD5
+        run: env -u TEST_INTEGRATION cargo test --lib --no-default-features --features fs,aws-core,reqwest,reqwest/native-tls,ring aws::
+
       - name: GCS Output
         if: ${{ !cancelled() }}
         run: docker logs $GCS_CONTAINER
@@ -257,6 +303,10 @@ jobs:
       - name: LocalStack Output
         if: ${{ !cancelled() }}
         run: docker logs $LOCALSTACK_CONTAINER
+
+      - name: RustFS Output
+        if: ${{ !cancelled() }}
+        run: docker logs $RUSTFS_CONTAINER
 
       - name: EC2 Metadata Output
         if: ${{ !cancelled() }}

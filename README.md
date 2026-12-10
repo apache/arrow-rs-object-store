@@ -60,6 +60,11 @@ cargo build -p object_store --no-default-features --features aws-base --target w
 
 See [Disabling `reqwest`] in the crate docs for full details.
 
+Use `aws-core` for S3 without the `md-5` dependency. Without MD5 support, S3
+deletes use single-object requests and SSE-C is unavailable. Cargo combines
+features across dependencies that use `object_store`, so if another dependency
+enables `aws-base` or `aws`, it also enables MD5 support.
+
 [`reqwest`]: https://crates.io/crates/reqwest
 [`wasm32-wasip1`]: https://doc.rust-lang.org/rustc/platform-support/wasm32-wasip1.html
 [Disabling `reqwest`]: https://docs.rs/object_store/latest/object_store/#disabling-reqwest
@@ -110,6 +115,6 @@ Planned Release Schedule
 
 | Approximate Date | Version  | Notes                          | Ticket                                                             |
 |------------------|----------|--------------------------------|:-------------------------------------------------------------------|
-| May 2026         | `0.14.0` | Major, breaking API changes    | [#673](https://github.com/apache/arrow-rs-object-store/issues/673) |
-| Aug 2026         | `0.14.1` | Minor, NO breaking API changes | [#761](https://github.com/apache/arrow-rs-object-store/issues/761) |
-| Sep 2026         | `0.15.0` | Major, breaking API changes    | [#762](https://github.com/apache/arrow-rs-object-store/issues/762) |
+| Sep 2026         | `0.14.2` | Minor, NO breaking API changes | [#832](https://github.com/apache/arrow-rs-object-store/issues/832) |
+| Oct 2026         | `0.14.3` | Minor, NO breaking API changes | [#833](https://github.com/apache/arrow-rs-object-store/issues/833) |
+| TBD              | `0.15.0` | Major, breaking API changes    | [#762](https://github.com/apache/arrow-rs-object-store/issues/762) |

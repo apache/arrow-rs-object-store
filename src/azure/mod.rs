@@ -45,6 +45,7 @@ use url::Url;
 use crate::client::get::GetClientExt;
 use crate::client::list::{ListClient, ListClientExt};
 use crate::client::{CredentialProvider, crypto_provider};
+use crate::retry::{MultipartRetry, RetryPolicy};
 pub use credential::{AzureAccessKey, AzureAuthorizer, authority_hosts};
 
 mod builder;
@@ -106,6 +107,7 @@ impl ObjectStore for MicrosoftAzure {
         location: &Path,
         opts: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>> {
+        let retry_policy = opts.retry_policy();
         Ok(Box::new(AzureMultiPartUpload {
             part_idx: 0,
             opts,
@@ -113,6 +115,7 @@ impl ObjectStore for MicrosoftAzure {
                 client: Arc::clone(&self.client),
                 location: location.clone(),
                 parts: Default::default(),
+                retry_policy,
             }),
         }))
     }
@@ -189,6 +192,13 @@ impl ObjectStore for MicrosoftAzure {
 impl Signer for MicrosoftAzure {
     /// Create a URL containing the relevant [Service SAS] query parameters that authorize a request
     /// via `method` to the resource at `path` valid for the duration specified in `expires_in`.
+    ///
+    /// Unlike S3 and GCS, Azure does not implement [`Signer::signed_url_opts`]: a SAS signs a
+    /// fixed set of fields rather than folding arbitrary query parameters or request headers into
+    /// the signature, so that method returns an error if extra query parameters or headers are
+    /// supplied. This is not needed for presigned block-blob uploads — a SAS authorizes by
+    /// permission and resource, so a client can append the unsigned `comp=block` and `blockid`
+    /// operation parameters to the URL returned by [`Signer::signed_url`].
     ///
     /// [Service SAS]: https://learn.microsoft.com/en-us/rest/api/storageservices/create-service-sas
     ///
@@ -272,6 +282,7 @@ struct UploadState {
     location: Path,
     parts: Parts,
     client: Arc<AzureClient>,
+    retry_policy: Option<Arc<dyn RetryPolicy>>,
 }
 
 #[async_trait]
@@ -280,10 +291,23 @@ impl MultipartUpload for AzureMultiPartUpload {
         let idx = self.part_idx;
         self.part_idx += 1;
         let state = Arc::clone(&self.state);
+        let content_id = AzureClient::new_block_id();
         Box::pin(async move {
-            let part = state.client.put_block(&state.location, idx, data).await?;
-            state.parts.put(idx, part);
-            Ok(())
+            let mut retry = MultipartRetry::new(state.retry_policy.clone());
+            loop {
+                match state
+                    .client
+                    .put_block(&state.location, &content_id, data.clone())
+                    .await
+                {
+                    Ok(part) => {
+                        state.parts.put(idx, part);
+                        return Ok(());
+                    }
+                    Err(error) if retry.should_retry(&error).await => continue,
+                    Err(error) => return Err(error),
+                }
+            }
         })
     }
 
@@ -385,10 +409,11 @@ impl MultipartStore for MicrosoftAzure {
         &self,
         path: &Path,
         _: &MultipartId,
-        part_idx: usize,
+        _: usize,
         data: PutPayload,
     ) -> Result<PartId> {
-        self.client.put_block(path, part_idx, data).await
+        let content_id = AzureClient::new_block_id();
+        self.client.put_block(path, &content_id, data).await
     }
 
     async fn complete_multipart(

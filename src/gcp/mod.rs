@@ -43,7 +43,9 @@ use std::time::Duration;
 use crate::CopyOptions;
 use crate::client::{CredentialProvider, crypto_provider};
 use crate::gcp::credential::GCSAuthorizer;
-use crate::signer::Signer;
+use crate::retry::{MultipartRetry, RetryPolicy};
+use crate::signer::{SignedUrlOptions, Signer};
+use crate::util::validate_signed_url_extras;
 use crate::{
     GetOptions, GetResult, ListResult, MultipartId, MultipartUpload, ObjectMeta, ObjectStore,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, Result, UploadPart, multipart::PartId,
@@ -51,7 +53,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use client::GoogleCloudStorageClient;
-use futures_util::stream::{BoxStream, StreamExt};
+use futures_util::stream::{BoxStream, StreamExt, TryStreamExt};
 use http::Method;
 use url::Url;
 
@@ -116,6 +118,7 @@ struct UploadState {
     path: Path,
     multipart_id: MultipartId,
     parts: Parts,
+    retry_policy: Option<Arc<dyn RetryPolicy>>,
 }
 
 #[async_trait]
@@ -125,12 +128,21 @@ impl MultipartUpload for GCSMultipartUpload {
         self.part_idx += 1;
         let state = Arc::clone(&self.state);
         Box::pin(async move {
-            let part = state
-                .client
-                .put_part(&state.path, &state.multipart_id, idx, payload)
-                .await?;
-            state.parts.put(idx, part);
-            Ok(())
+            let mut retry = MultipartRetry::new(state.retry_policy.clone());
+            loop {
+                match state
+                    .client
+                    .put_part(&state.path, &state.multipart_id, idx, payload.clone())
+                    .await
+                {
+                    Ok(part) => {
+                        state.parts.put(idx, part);
+                        return Ok(());
+                    }
+                    Err(error) if retry.should_retry(&error).await => continue,
+                    Err(error) => return Err(error),
+                }
+            }
         })
     }
 
@@ -167,6 +179,7 @@ impl ObjectStore for GoogleCloudStorage {
         location: &Path,
         opts: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>> {
+        let retry_policy = opts.retry_policy();
         let upload_id = self.client.multipart_initiate(location, opts).await?;
 
         Ok(Box::new(GCSMultipartUpload {
@@ -176,6 +189,7 @@ impl ObjectStore for GoogleCloudStorage {
                 path: location.clone(),
                 multipart_id: upload_id.clone(),
                 parts: Default::default(),
+                retry_policy,
             }),
         }))
     }
@@ -189,16 +203,40 @@ impl ObjectStore for GoogleCloudStorage {
         locations: BoxStream<'static, Result<Path>>,
     ) -> BoxStream<'static, Result<Path>> {
         let client = Arc::clone(&self.client);
+
+        // Some GCS-compatible services do not implement the JSON API batch
+        // endpoint (`POST /batch/storage/v1`). When bulk delete is disabled,
+        // fall back to parallel single-object `DELETE` requests.
+        if client.config().disable_bulk_delete {
+            return locations
+                .map(move |location| {
+                    let client = Arc::clone(&client);
+                    async move {
+                        let location = location?;
+                        client.delete_request(&location).await?;
+                        Ok(location)
+                    }
+                })
+                .buffered(10)
+                .boxed();
+        }
+
         locations
-            .map(move |location| {
+            .try_chunks(client::MAX_BATCH_SIZE)
+            .map(move |locations| {
                 let client = Arc::clone(&client);
                 async move {
-                    let location = location?;
-                    client.delete_request(&location).await?;
-                    Ok(location)
+                    // Early return the error. We ignore the paths that have already been
+                    // collected into the chunk.
+                    let locations = locations.map_err(|e| e.1)?;
+                    client
+                        .bulk_delete_request(locations)
+                        .await
+                        .map(futures_util::stream::iter)
                 }
             })
-            .buffered(10)
+            .buffered(20)
+            .try_flatten()
             .boxed()
     }
 
@@ -323,12 +361,38 @@ impl MultipartStore for GoogleCloudStorage {
 #[async_trait]
 impl Signer for GoogleCloudStorage {
     async fn signed_url(&self, method: Method, path: &Path, expires_in: Duration) -> Result<Url> {
+        self.signed_url_opts(method, path, expires_in, &SignedUrlOptions::default())
+            .await
+    }
+
+    /// Create a signed URL, additionally folding the query parameters and headers in `options`
+    /// into the signature.
+    ///
+    /// `extra_query` lets callers sign query parameters the recipient must send, and
+    /// `signed_headers` binds request headers (e.g. `content-type`) to the signature; the
+    /// recipient must send exactly these headers and values.
+    async fn signed_url_opts(
+        &self,
+        method: Method,
+        path: &Path,
+        expires_in: Duration,
+        options: &SignedUrlOptions,
+    ) -> Result<Url> {
         if expires_in.as_secs() > 604800 {
             return Err(crate::Error::Generic {
                 store: STORE,
                 source: "Expiration Time can't be longer than 604800 seconds (7 days).".into(),
             });
         }
+
+        // Validate the caller-provided extras up front, rejecting reserved query parameters and
+        // headers controlled by the signer.
+        validate_signed_url_extras(
+            STORE,
+            &options.extra_query,
+            &options.signed_headers,
+            "x-goog-",
+        )?;
 
         let config = self.client.config();
         let path_url = config.path_url(path);
@@ -342,7 +406,15 @@ impl Signer for GoogleCloudStorage {
 
         let crypto = crypto_provider(self.client.config().crypto.as_deref())?;
         authorizer
-            .sign(crypto, method, &mut url, expires_in, &self.client)
+            .sign_with(
+                crypto,
+                method,
+                &mut url,
+                &options.extra_query,
+                &options.signed_headers,
+                expires_in,
+                &self.client,
+            )
             .await?;
 
         Ok(url)
@@ -363,14 +435,118 @@ impl PaginatedListStore for GoogleCloudStorage {
 #[cfg(test)]
 mod test {
     use credential::DEFAULT_GCS_BASE_URL;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    use crate::ClientOptions;
+    use crate::CredentialProvider;
     use crate::ObjectStoreExt;
+    use crate::client::mock_server::MockServer;
     use crate::integration::*;
     use crate::tests::*;
+    use futures_util::TryStreamExt;
+    use http::Response;
 
     use super::*;
 
     const NON_EXISTENT_NAME: &str = "nonexistentname";
+
+    #[derive(Debug)]
+    struct CountingCredentialProvider(AtomicUsize);
+
+    #[async_trait]
+    impl CredentialProvider for CountingCredentialProvider {
+        type Credential = GcpCredential;
+
+        async fn get_credential(&self) -> crate::Result<Arc<Self::Credential>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::new(GcpCredential {
+                bearer: "test-token".to_string(),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn gcs_skip_signature_skips_credentials_and_authorization() {
+        let mock = MockServer::new().await;
+        let credentials = Arc::new(CountingCredentialProvider(AtomicUsize::new(0)));
+        let signed_authorized = Arc::new(AtomicBool::new(false));
+        let skipped_authorized = Arc::new(AtomicBool::new(false));
+
+        let signed_authorized_request = Arc::clone(&signed_authorized);
+        mock.push_fn(move |request| {
+            signed_authorized_request.store(
+                request
+                    .headers()
+                    .get(http::header::AUTHORIZATION)
+                    .is_some_and(|value| value == "Bearer test-token"),
+                Ordering::SeqCst,
+            );
+            Response::builder()
+                .status(200)
+                .header(http::header::ETAG, "test-etag")
+                .body(String::new())
+                .unwrap()
+        });
+        let skipped_authorized_request = Arc::clone(&skipped_authorized);
+        mock.push_fn(move |request| {
+            skipped_authorized_request.store(
+                request.headers().get(http::header::AUTHORIZATION).is_some(),
+                Ordering::SeqCst,
+            );
+            Response::builder()
+                .status(200)
+                .header(http::header::ETAG, "test-etag")
+                .body(String::new())
+                .unwrap()
+        });
+
+        let build_store = |skip_signature| {
+            GoogleCloudStorageBuilder::new()
+                .with_bucket_name("test-bucket")
+                .with_base_url(mock.url())
+                .with_client_options(ClientOptions::new().with_allow_http(true))
+                .with_credentials(Arc::<CountingCredentialProvider>::clone(&credentials))
+                .with_skip_signature(skip_signature)
+                .build()
+                .unwrap()
+        };
+
+        build_store(false)
+            .put(&Path::from("signed"), b"data".to_vec().into())
+            .await
+            .unwrap();
+        assert_eq!(credentials.0.load(Ordering::SeqCst), 1);
+        assert!(signed_authorized.load(Ordering::SeqCst));
+
+        build_store(true)
+            .put(&Path::from("unsigned"), b"data".to_vec().into())
+            .await
+            .unwrap();
+        assert_eq!(credentials.0.load(Ordering::SeqCst), 1);
+        assert!(!skipped_authorized.load(Ordering::SeqCst));
+
+        mock.shutdown().await;
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn test_list_error_status_mapping() {
+        let mock = MockServer::new().await;
+        let store = GoogleCloudStorageBuilder::new()
+            .with_bucket_name("test-bucket")
+            .with_base_url(mock.url())
+            .with_client_options(ClientOptions::new().with_allow_http(true))
+            .with_skip_signature(true)
+            .with_retry(crate::RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+
+        crate::client::mock_server::assert_list_error_mapping(&mock, &store, STORE).await;
+        mock.shutdown().await;
+    }
 
     #[tokio::test]
     async fn gcs_test() {
@@ -410,6 +586,8 @@ mod test {
         // Fake GCS server does not yet implement XML Multipart uploads
         let test_multipart = integration.client.config().base_url == DEFAULT_GCS_BASE_URL;
         response_extensions(&integration, test_multipart).await;
+
+        delete_stream_many().await;
     }
 
     #[cfg(feature = "reqwest")]
@@ -441,6 +619,54 @@ mod test {
         let resp = resp.error_for_status().unwrap();
         let data = resp.bytes().await.unwrap();
         assert_eq!(data.as_ref(), b"data");
+    }
+
+    /// Deletes more objects than fit in a single batch, interleaved with objects
+    /// that do not exist, with and without bulk delete
+    ///
+    /// Called from [`gcs_test`] as tests sharing the bucket must not run concurrently
+    async fn delete_stream_many() {
+        for disable_bulk_delete in [false, true] {
+            let integration = GoogleCloudStorageBuilder::from_env()
+                .with_disable_bulk_delete(disable_bulk_delete)
+                .build()
+                .unwrap();
+
+            let prefix = Path::from(format!("test_delete_stream_many_{disable_bulk_delete}"));
+            // More than two batches of `client::MAX_BATCH_SIZE`
+            let paths: Vec<_> = (0..250)
+                .map(|i| prefix.clone().join(format!("{i:03}").as_str()))
+                .collect();
+            futures_util::stream::iter(&paths)
+                .map(|p| integration.put(p, "data".into()))
+                .buffer_unordered(16)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+
+            // Interleave paths that do not exist
+            let mut input = paths.clone();
+            input.insert(150, prefix.clone().join("missing_1"));
+            input.insert(3, prefix.clone().join("missing_0"));
+
+            let results: Vec<_> = integration
+                .delete_stream(futures_util::stream::iter(input.clone()).map(Ok).boxed())
+                .collect()
+                .await;
+            assert_eq!(results.len(), input.len());
+            for (path, result) in input.iter().zip(&results) {
+                match path.filename().unwrap().starts_with("missing") {
+                    true => assert!(
+                        matches!(result, Err(crate::Error::NotFound { path: p, .. }) if p == path.as_ref()),
+                        "{result:?}"
+                    ),
+                    false => assert_eq!(result.as_ref().unwrap(), path),
+                }
+            }
+
+            let remaining: Vec<_> = integration.list(Some(&prefix)).try_collect().await.unwrap();
+            assert!(remaining.is_empty(), "{remaining:?}");
+        }
     }
 
     #[tokio::test]
