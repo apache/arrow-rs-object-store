@@ -527,6 +527,7 @@ mod test {
             .put_opts(&path, "data".into(), PutOptions::default())
             .await
             .unwrap();
+        mock.shutdown().await;
 
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
@@ -536,8 +537,6 @@ mod test {
         assert_eq!(requests[1].1.as_deref(), Some("private"));
         assert_eq!(requests[2].0, Method::PUT);
         assert_eq!(requests[2].1, None);
-        drop(requests);
-        mock.shutdown().await;
     }
 
     #[cfg(feature = "reqwest")]
