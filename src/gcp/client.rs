@@ -53,6 +53,8 @@ const DEFAULT_CONTENT_TYPE: &str = "application/octet-stream";
 const USER_DEFINED_METADATA_HEADER_PREFIX: &str = "x-goog-meta-";
 const STORAGE_CLASS: &str = "x-goog-storage-class";
 
+const ACL: &str = "x-goog-acl";
+
 static VERSION_MATCH: HeaderName = HeaderName::from_static("x-goog-if-generation-match");
 
 #[derive(Debug, thiserror::Error)]
@@ -205,7 +207,7 @@ impl Request<'_> {
                     builder.header(CONTENT_TYPE, v.as_ref())
                 }
                 Attribute::StorageClass => builder.header(STORAGE_CLASS, v.as_ref()),
-                Attribute::Acl => builder.header("x-goog-acl", v.as_ref()),
+                Attribute::Acl => builder.header(ACL, v.as_ref()),
                 Attribute::Metadata(k_suffix) => builder.header(
                     &format!("{USER_DEFINED_METADATA_HEADER_PREFIX}{k_suffix}"),
                     v.as_ref(),
