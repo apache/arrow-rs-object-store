@@ -815,7 +815,7 @@ pub mod client;
 pub use client::{
     ClientConfigKey, ClientOptions, CredentialProvider, StaticCredentialProvider,
     backoff::BackoffConfig,
-    retry::{RetryConfig, RetryError},
+    retry::{RetryConfig, RetryError, RetryStatusPolicy},
 };
 
 #[cfg(all(
