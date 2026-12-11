@@ -50,7 +50,7 @@ use http::header::{
     CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH,
     CONTENT_TYPE,
 };
-use http::{HeaderMap, HeaderName, Method};
+use http::{HeaderMap, HeaderName, Method, StatusCode};
 use itertools::Itertools;
 use percent_encoding::{PercentEncode, utf8_percent_encode};
 use quick_xml::events::{self as xml_events};
@@ -109,6 +109,7 @@ pub(crate) enum Error {
     CompleteMultipartRequest {
         source: crate::client::retry::RetryError,
         path: String,
+        create_only: bool,
     },
 
     #[error("Error getting complete multipart response body: {}", source)]
@@ -129,8 +130,24 @@ pub(crate) enum Error {
 impl From<Error> for crate::Error {
     fn from(err: Error) -> Self {
         match err {
-            Error::CompleteMultipartRequest { source, path }
-            | Error::ListRequest { source, path } => source.error(STORE, path),
+            Error::CompleteMultipartRequest {
+                source,
+                path,
+                create_only,
+            } => match source.s3_status() {
+                Some(StatusCode::PRECONDITION_FAILED) => Self::Precondition {
+                    path,
+                    source: Box::new(source),
+                },
+                Some(StatusCode::CONFLICT | StatusCode::NOT_FOUND) if create_only => {
+                    Self::Generic {
+                        store: STORE,
+                        source: Box::new(source),
+                    }
+                }
+                _ => source.error(STORE, path),
+            },
+            Error::ListRequest { source, path } => source.error(STORE, path),
             Error::DeleteObjectsRequest { source, paths } => source.error(STORE, paths.join(",")),
             _ => Self::Generic {
                 store: STORE,
@@ -788,7 +805,21 @@ impl S3Client {
             request = request.with_encryption_headers();
         }
 
-        let (parts, body) = request.send().await?.into_parts();
+        let (parts, body) = match request.send().await {
+            Ok(response) => response.into_parts(),
+            Err(RequestError::Retry { source, .. })
+                if is_copy
+                    && (source.status() == Some(StatusCode::CONFLICT)
+                        || (source.status() == Some(StatusCode::NOT_FOUND)
+                            && source.s3_error_code_is("NoSuchUpload"))) =>
+            {
+                return Err(crate::Error::Generic {
+                    store: STORE,
+                    source: Box::new(source),
+                });
+            }
+            Err(error) => return Err(error.into()),
+        };
         let (e_tag, checksum_sha256, checksum_crc64nvme) = if is_copy {
             let response = body
                 .bytes()
@@ -880,6 +911,16 @@ impl S3Client {
             .body(body)
             .with_aws_sigv4(authorizer, None)?;
 
+        let create_only = matches!(mode, CompleteMultipartMode::Create)
+            || self
+                .config
+                .client_options
+                .get_default_headers()
+                .is_some_and(|headers| {
+                    headers
+                        .get("if-none-match")
+                        .is_some_and(|value| value == "*")
+                });
         let request = match mode {
             CompleteMultipartMode::Overwrite => request,
             CompleteMultipartMode::Create => request.header("If-None-Match", "*"),
@@ -898,6 +939,7 @@ impl S3Client {
             .map_err(|source| Error::CompleteMultipartRequest {
                 source,
                 path: location.as_ref().to_string(),
+                create_only,
             })?;
 
         let (parts, body) = response.into_parts();

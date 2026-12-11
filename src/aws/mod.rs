@@ -438,7 +438,17 @@ impl ObjectStore for AmazonS3 {
                         let upload_id = self
                             .client
                             .create_multipart(to, PutMultipartOptions::default())
-                            .await?;
+                            .await
+                            .map_err(|error| match error {
+                                // Initiation only addresses the destination.
+                                Error::NotFound { .. } | Error::AlreadyExists { .. } => {
+                                    Error::Generic {
+                                        store: STORE,
+                                        source: Box::new(error),
+                                    }
+                                }
+                                error => error,
+                            })?;
 
                         let res = async {
                             let part_id = self
@@ -484,8 +494,17 @@ impl ObjectStore for AmazonS3 {
 
                 let req = self.client.copy_request(from, to);
                 match req.header(k, v).send().await {
+                    Err(RequestError::Retry { source, .. })
+                        if source.status() == Some(StatusCode::CONFLICT)
+                            && status != StatusCode::CONFLICT =>
+                    {
+                        Err(Error::Generic {
+                            store: "S3",
+                            source: Box::new(source),
+                        })
+                    }
                     Err(RequestError::Retry { source, path })
-                        if source.status() == Some(status) =>
+                        if source.s3_status() == Some(status) =>
                     {
                         Err(Error::AlreadyExists {
                             source: Box::new(source),
@@ -747,7 +766,6 @@ impl PaginatedListStore for AmazonS3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "md-5")]
     use crate::ClientOptions;
     use crate::ObjectStoreExt;
     #[cfg(feature = "reqwest")]
@@ -770,6 +788,306 @@ mod tests {
     use http::header::ETAG;
     #[cfg(feature = "reqwest")]
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn copy_create_classifies_s3_response_errors() {
+        let mock = MockServer::new().await;
+        let store = AmazonS3Builder::new()
+            .with_bucket_name("test")
+            .with_endpoint(mock.url())
+            .with_allow_http(true)
+            .with_skip_signature(true)
+            .with_copy_if_not_exists(S3CopyIfNotExists::Header(
+                "if-none-match".into(),
+                "*".into(),
+            ))
+            .with_retry(crate::RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+
+        let source = Path::from("source");
+        let target = Path::from("target");
+        let responses = [
+            (
+                200,
+                "<CopyObjectResult><ETag>etag</ETag></CopyObjectResult>",
+                "ok",
+            ),
+            (
+                200,
+                "<?xml version=\"1.0\"?><Error><Code>PreconditionFailed</Code></Error>",
+                "exists",
+            ),
+            (
+                412,
+                "<Error><Code>PreconditionFailed</Code></Error>",
+                "exists",
+            ),
+            (
+                409,
+                "<Error><Code>ConditionalRequestConflict</Code></Error>",
+                "generic",
+            ),
+            (
+                409,
+                "<Error><Code>OperationAborted</Code></Error>",
+                "generic",
+            ),
+            (404, "<Error><Code>NoSuchKey</Code></Error>", "missing"),
+            (403, "<Error><Code>AccessDenied</Code></Error>", "denied"),
+            (
+                200,
+                "<Error><Code>UnexpectedError</Code></Error>",
+                "generic",
+            ),
+        ];
+
+        for (status, body, kind) in responses {
+            mock.push_fn(move |request| {
+                assert_eq!(request.headers()["if-none-match"], "*");
+                Response::builder()
+                    .status(status)
+                    .body(body.to_owned())
+                    .unwrap()
+            });
+            let result = store.copy_if_not_exists(&source, &target).await;
+            match kind {
+                "ok" => assert!(result.is_ok(), "{result:?}"),
+                "exists" => {
+                    let Error::AlreadyExists { path, source } = result.unwrap_err() else {
+                        panic!("expected an existing destination for HTTP {status}");
+                    };
+                    assert_eq!(path, "target");
+                    assert_eq!(
+                        source.downcast_ref::<crate::RetryError>().unwrap().status(),
+                        Some(StatusCode::from_u16(status).unwrap()),
+                    );
+                }
+                "denied" => assert!(
+                    matches!(result, Err(Error::PermissionDenied { .. })),
+                    "{result:?}"
+                ),
+                "missing" => assert!(matches!(result, Err(Error::NotFound { .. })), "{result:?}"),
+                _ => assert!(matches!(result, Err(Error::Generic { .. })), "{result:?}"),
+            }
+        }
+        let custom = AmazonS3Builder::new()
+            .with_bucket_name("test")
+            .with_endpoint(mock.url())
+            .with_allow_http(true)
+            .with_skip_signature(true)
+            .with_copy_if_not_exists(S3CopyIfNotExists::HeaderWithStatus(
+                "x-custom-copy-if-absent".into(),
+                "true".into(),
+                StatusCode::CONFLICT,
+            ))
+            .build()
+            .unwrap();
+        mock.push_fn(|request| {
+            assert_eq!(request.headers()["x-custom-copy-if-absent"], "true");
+            Response::builder().status(409).body(String::new()).unwrap()
+        });
+        assert!(matches!(
+            custom.copy_if_not_exists(&source, &target).await,
+            Err(Error::AlreadyExists { path, .. }) if path == "target"
+        ));
+        mock.shutdown().await;
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn multipart_copy_create_classifies_s3_response_errors() {
+        let mock = MockServer::new().await;
+        let store = AmazonS3Builder::new()
+            .with_bucket_name("test")
+            .with_endpoint(mock.url())
+            .with_allow_http(true)
+            .with_skip_signature(true)
+            .with_copy_if_not_exists(S3CopyIfNotExists::Multipart)
+            .with_retry(crate::RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+
+        let source = Path::from("source");
+        let target = Path::from("target");
+        for (part_error, status, code) in [
+            (true, StatusCode::NOT_FOUND, "NoSuchUpload"),
+            (true, StatusCode::NOT_FOUND, "NoSuchKey"),
+            (false, StatusCode::CONFLICT, "ConditionalRequestConflict"),
+            (false, StatusCode::OK, "PreconditionFailed"),
+        ] {
+            mock.push_fn(|request| {
+                assert_eq!(request.method(), Method::POST);
+                assert_eq!(request.uri().query(), Some("uploads="));
+                Response::new(
+                    "<InitiateMultipartUploadResult><UploadId>upload</UploadId></InitiateMultipartUploadResult>"
+                        .to_owned(),
+                )
+            });
+            if !part_error {
+                mock.push_fn(|request| {
+                    assert_eq!(request.method(), Method::PUT);
+                    assert_eq!(request.headers()["x-amz-copy-source"], "test/source");
+                    Response::new("<CopyPartResult><ETag>part</ETag></CopyPartResult>".to_owned())
+                });
+            }
+            mock.push_fn(move |request| {
+                if part_error {
+                    assert_eq!(request.method(), Method::PUT);
+                    assert_eq!(request.headers()["x-amz-copy-source"], "test/source");
+                } else {
+                    assert_eq!(request.method(), Method::POST);
+                    assert_eq!(request.headers()[IF_NONE_MATCH], "*");
+                }
+                Response::builder()
+                    .status(status)
+                    .body(format!("<Error><Code>{code}</Code></Error>"))
+                    .unwrap()
+            });
+            mock.push_fn(|request| {
+                assert_eq!(request.method(), Method::DELETE);
+                assert_eq!(request.uri().query(), Some("uploadId=upload"));
+                Response::builder()
+                    .status(StatusCode::NO_CONTENT)
+                    .body(String::new())
+                    .unwrap()
+            });
+
+            let error = store
+                .copy_if_not_exists(&source, &target)
+                .await
+                .unwrap_err();
+            match (code, error) {
+                ("NoSuchKey", Error::NotFound { source, .. })
+                | ("NoSuchUpload" | "ConditionalRequestConflict", Error::Generic { source, .. }) => {
+                    let retry = source.downcast_ref::<crate::RetryError>().unwrap();
+                    assert_eq!(retry.status(), Some(status));
+                    assert_eq!(
+                        retry.body(),
+                        Some(format!("<Error><Code>{code}</Code></Error>").as_str()),
+                    );
+                }
+                ("PreconditionFailed", Error::AlreadyExists { path, .. }) => {
+                    assert_eq!(path, "target");
+                }
+                (_, error) => panic!("unexpected error for {code}: {error:?}"),
+            }
+        }
+        mock.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn express_upload_part_copy_uses_iam_credentials() {
+        use crate::client::{
+            HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService,
+        };
+        use http::header::AUTHORIZATION;
+
+        #[derive(Clone, Debug)]
+        struct ExpressService(Option<HeaderMap>);
+
+        impl HttpConnector for ExpressService {
+            fn connect(&self, options: &ClientOptions) -> Result<HttpClient> {
+                Ok(HttpClient::new(Self(
+                    options.get_default_headers().cloned(),
+                )))
+            }
+        }
+
+        #[async_trait]
+        impl HttpService for ExpressService {
+            async fn call(
+                &self,
+                request: HttpRequest,
+            ) -> std::result::Result<HttpResponse, HttpError> {
+                let auth = request.headers()[AUTHORIZATION].to_str().unwrap();
+                let query = request.uri().query().unwrap();
+                if query == "session" {
+                    assert!(auth.contains("Credential=iam-key/"));
+                    let defaults = self.0.as_ref().unwrap();
+                    assert!(!defaults.contains_key("if-none-match"));
+                    assert!(!defaults.contains_key("if-match"));
+                    assert_eq!(defaults["x-test-header"], "preserved");
+                    return Ok(HttpResponse::new(concat!(
+                        "<CreateSessionResult><Credentials>",
+                        "<AccessKeyId>express-key</AccessKeyId><SecretAccessKey>express-secret</SecretAccessKey>",
+                        "<SessionToken>express-token</SessionToken><Expiration>2030-01-01T00:00:00Z</Expiration>",
+                        "</Credentials></CreateSessionResult>"
+                    ).to_owned().into()));
+                }
+                if request.headers().contains_key("x-amz-copy-source") {
+                    assert!(query.contains("partNumber=1"));
+                    assert!(auth.contains("Credential=iam-key/"));
+                    assert!(!request.headers().contains_key("x-amz-s3session-token"));
+                    assert_eq!(request.headers()["x-amz-security-token"], "iam-token");
+                    return Ok(HttpResponse::new(
+                        "<CopyPartResult><ETag>copied</ETag></CopyPartResult>"
+                            .to_owned()
+                            .into(),
+                    ));
+                }
+                assert!(auth.contains("Credential=express-key/"));
+                assert_eq!(request.headers()["x-amz-s3session-token"], "express-token");
+                if request.method() == Method::PUT {
+                    assert!(query.contains("partNumber=2"));
+                    return Ok(http::Response::builder()
+                        .header("etag", "uploaded")
+                        .body(String::new().into())
+                        .unwrap());
+                }
+                assert_eq!(request.method(), Method::POST);
+                assert_eq!(request.headers()["if-none-match"], "*");
+                Ok(HttpResponse::new(
+                    "<Error><Code>PreconditionFailed</Code></Error>"
+                        .to_owned()
+                        .into(),
+                ))
+            }
+        }
+
+        let mut headers = HeaderMap::new();
+        headers.insert(IF_NONE_MATCH, HeaderValue::from_static("*"));
+        headers.insert("x-test-header", HeaderValue::from_static("preserved"));
+        let store = AmazonS3Builder::new()
+            .with_bucket_name("test--use1-az4--x-s3")
+            .with_s3_express(true)
+            .with_access_key_id("iam-key")
+            .with_secret_access_key("iam-secret")
+            .with_token("iam-token")
+            .with_http_connector(ExpressService(None))
+            .with_client_options(ClientOptions::new().with_default_headers(headers))
+            .build()
+            .unwrap();
+        let source = Path::from("source");
+        let target = Path::from("target");
+        let upload = "upload".to_string();
+        let copy = store
+            .client
+            .put_part(&target, &upload, 0, PutPartPayload::Copy(&source))
+            .await
+            .unwrap();
+        let put = store
+            .client
+            .put_part(
+                &target,
+                &upload,
+                1,
+                PutPartPayload::Part(PutPayload::from_static(b"data")),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.client.complete_multipart(&target, &upload, vec![copy, put], CompleteMultipartMode::Overwrite).await,
+            Err(Error::Precondition { path, .. }) if path == "target"
+        ));
+    }
 
     const NON_EXISTENT_NAME: &str = "nonexistentname";
 

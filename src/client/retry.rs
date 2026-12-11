@@ -196,6 +196,24 @@ impl RetryError {
         }
     }
 
+    #[cfg(feature = "aws-core")]
+    pub(crate) fn s3_error_code_is(&self, expected: &str) -> bool {
+        self.body()
+            .and_then(|body| parse_xml_error(body).ok().flatten())
+            .and_then(|error| error.code)
+            .is_some_and(|code| code.trim() == expected)
+    }
+
+    #[cfg(feature = "aws-core")]
+    pub(crate) fn s3_status(&self) -> Option<StatusCode> {
+        let status = self.status()?;
+        // Keep the wire status available to callers of RetryError::status.
+        if status.is_success() && self.s3_error_code_is("PreconditionFailed") {
+            return Some(StatusCode::PRECONDITION_FAILED);
+        }
+        Some(status)
+    }
+
     pub(crate) fn error(self, store: &'static str, path: String) -> crate::Error {
         match self.status() {
             Some(StatusCode::NOT_FOUND) => crate::Error::NotFound {
@@ -338,26 +356,12 @@ struct XmlError {
 /// [CompleteMultipartUpload]: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
 /// [DeleteObjects]: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
 fn parse_xml_error_body(response_body: &str) -> ResponseBodyError {
-    use quick_xml::Reader;
     use quick_xml::de::DeError;
     use quick_xml::errors::{Error as XmlErrorKind, IllFormedError};
-    use quick_xml::events::Event;
 
-    let mut reader = Reader::from_str(response_body);
-    reader.config_mut().trim_text(true);
-    let is_error_root = loop {
-        match reader.read_event() {
-            Ok(Event::Start(e) | Event::Empty(e)) => break e.local_name().as_ref() == "Error",
-            Ok(Event::Decl(_) | Event::Comment(_) | Event::PI(_)) => {}
-            _ => break false,
-        }
-    };
-    if !is_error_root {
-        return ResponseBodyError::None;
-    }
-
-    match quick_xml::de::from_str::<XmlError>(response_body) {
-        Ok(err) => match err.code.as_deref().map(str::trim) {
+    match parse_xml_error(response_body) {
+        Ok(None) => ResponseBodyError::None,
+        Ok(Some(err)) => match err.code.as_deref().map(str::trim) {
             Some("InternalError" | "SlowDown" | "ServiceUnavailable" | "RequestTimeout") => {
                 ResponseBodyError::Retryable
             }
@@ -370,6 +374,23 @@ fn parse_xml_error_body(response_body: &str) -> ResponseBodyError {
             | XmlErrorKind::Syntax(_),
         )) => ResponseBodyError::Retryable,
         Err(_) => ResponseBodyError::Fatal,
+    }
+}
+
+fn parse_xml_error(response_body: &str) -> Result<Option<XmlError>, quick_xml::de::DeError> {
+    use quick_xml::Reader;
+    use quick_xml::events::Event;
+
+    let mut reader = Reader::from_str(response_body);
+    reader.config_mut().trim_text(true);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e) | Event::Empty(e)) if e.local_name().as_ref() == "Error" => {
+                return quick_xml::de::from_str(response_body).map(Some);
+            }
+            Ok(Event::Decl(_) | Event::Comment(_) | Event::PI(_)) => {}
+            _ => return Ok(None),
+        }
     }
 }
 
