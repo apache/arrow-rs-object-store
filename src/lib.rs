@@ -1964,8 +1964,10 @@ impl GetResult {
 
     /// Converts this into a byte stream
     ///
-    /// If the `self.kind` is [`GetResultPayload::File`] will perform chunked reads of the file,
-    /// otherwise will return the [`GetResultPayload::Stream`].
+    /// If `self.payload` is [`GetResultPayload::File`], performs chunked reads of the file
+    /// using a default chunk size (1 MiB), otherwise returns [`GetResultPayload::Stream`].
+    ///
+    /// Use [`Self::into_stream_with_chunk_size`] to customize the chunk size for local file reads.
     ///
     /// # Tokio Compatibility
     ///
@@ -1977,11 +1979,28 @@ impl GetResult {
     /// If not called from a tokio context, this will perform IO on the current thread with
     /// no additional complexity or overheads
     pub fn into_stream(self) -> BoxStream<'static, Result<Bytes>> {
+        const DEFAULT_CHUNK_SIZE: usize = 1024 * 1024;
+        self.into_stream_with_chunk_size(DEFAULT_CHUNK_SIZE)
+    }
+
+    /// Converts this into a byte stream using the specified `chunk_size` for local file reads
+    ///
+    /// If `self.payload` is [`GetResultPayload::File`], performs chunked reads of up to
+    /// `chunk_size` bytes per blocking read, otherwise returns [`GetResultPayload::Stream`]
+    /// unchanged.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `chunk_size` is `0`.
+    pub fn into_stream_with_chunk_size(
+        self,
+        chunk_size: usize,
+    ) -> BoxStream<'static, Result<Bytes>> {
+        assert!(chunk_size > 0, "chunk_size must be greater than 0");
         match self.payload {
             #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
             GetResultPayload::File(file, path) => {
-                const CHUNK_SIZE: usize = 8 * 1024;
-                local::chunked_stream(file, path, self.range, CHUNK_SIZE)
+                local::chunked_stream(file, path, self.range, chunk_size)
             }
             GetResultPayload::Stream(s) => s,
         }

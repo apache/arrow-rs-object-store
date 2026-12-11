@@ -31,7 +31,7 @@ use std::{collections::VecDeque, path::PathBuf};
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures_util::{FutureExt, TryStreamExt};
+use futures_util::FutureExt;
 use futures_util::{StreamExt, stream::BoxStream};
 use parking_lot::Mutex;
 use url::Url;
@@ -1193,52 +1193,59 @@ impl Drop for LocalUpload {
 }
 
 pub(crate) fn chunked_stream(
-    mut file: File,
+    file: File,
     path: PathBuf,
     range: Range<u64>,
     chunk_size: usize,
 ) -> BoxStream<'static, Result<Bytes, super::Error>> {
-    futures_util::stream::once(async move {
-        let requested = range.end - range.start;
+    assert!(chunk_size > 0, "chunk_size must be greater than 0");
+    let requested = range.end - range.start;
+    futures_util::stream::try_unfold(
+        (file, path, Some(range.start), requested),
+        move |(mut file, path, seek_to, remaining)| async move {
+            if remaining == 0 {
+                return Ok(None);
+            }
 
-        let (file, path) = maybe_spawn_blocking(move || {
-            file.seek(SeekFrom::Start(range.start as _))
-                .map_err(|err| map_seek_error(err, &file, &path, range.start))?;
-            Ok((file, path))
-        })
-        .await?;
+            maybe_spawn_blocking(move || {
+                if let Some(start) = seek_to {
+                    file.seek(SeekFrom::Start(start as _))
+                        .map_err(|err| map_seek_error(err, &file, &path, start))?;
+                }
 
-        let stream = futures_util::stream::try_unfold(
-            (file, path, requested),
-            move |(mut file, path, remaining)| {
-                maybe_spawn_blocking(move || {
-                    if remaining == 0 {
-                        return Ok(None);
-                    }
-
-                    let to_read = remaining.min(chunk_size as u64);
-                    let cap = usize::try_from(to_read).map_err(|_e| Error::InvalidRange {
-                        source: InvalidGetRange::TooLarge {
-                            requested: to_read,
-                            max: usize::MAX as u64,
-                        },
+                let to_read = remaining.min(chunk_size as u64);
+                let cap = usize::try_from(to_read).map_err(|_e| Error::InvalidRange {
+                    source: InvalidGetRange::TooLarge {
+                        requested: to_read,
+                        max: usize::MAX as u64,
+                    },
+                })?;
+                let mut buffer = Vec::with_capacity(cap);
+                let read = (&mut file)
+                    .take(to_read)
+                    .read_to_end(&mut buffer)
+                    .map_err(|e| Error::UnableToReadBytes {
+                        source: e,
+                        path: path.clone(),
                     })?;
-                    let mut buffer = Vec::with_capacity(cap);
-                    let read = (&mut file)
-                        .take(to_read)
-                        .read_to_end(&mut buffer)
-                        .map_err(|e| Error::UnableToReadBytes {
-                            source: e,
-                            path: path.clone(),
-                        })?;
 
-                    Ok(Some((buffer.into(), (file, path, remaining - read as u64))))
-                })
-            },
-        );
-        Ok::<_, super::Error>(stream)
-    })
-    .try_flatten()
+                if read == 0 {
+                    return Err(Error::OutOfRange {
+                        path,
+                        expected: requested,
+                        actual: requested - remaining,
+                    }
+                    .into());
+                }
+
+                Ok(Some((
+                    buffer.into(),
+                    (file, path, None, remaining - read as u64),
+                )))
+            })
+            .await
+        },
+    )
     .boxed()
 }
 
@@ -2273,6 +2280,116 @@ mod tests {
             Some(windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE as i32),
             "got: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn into_stream_chunk_sizes_and_ranges() {
+        let root = TempDir::new().unwrap();
+        let store = LocalFileSystem::new_with_prefix(root.path()).unwrap();
+        let location = Path::from("chunked_stream.bin");
+
+        let total_size = 2 * 1024 * 1024 + 512 * 1024;
+        let data: Vec<u8> = (0..total_size).map(|i| (i % 251) as u8).collect();
+        store.put(&location, data.clone().into()).await.unwrap();
+
+        // Default into_stream uses 1 MiB chunks
+        let chunks: Vec<Bytes> = store
+            .get(&location)
+            .await
+            .unwrap()
+            .into_stream()
+            .try_collect()
+            .await
+            .unwrap();
+        let lens: Vec<usize> = chunks.iter().map(Bytes::len).collect();
+        assert_eq!(lens, vec![1024 * 1024, 1024 * 1024, 512 * 1024]);
+        assert_eq!(chunks.concat(), data);
+
+        // Custom chunk size with bounded range
+        let range = 12_345u64..345_678u64;
+        let opts = GetOptions {
+            range: Some(crate::GetRange::Bounded(range.clone())),
+            ..Default::default()
+        };
+        let chunks: Vec<Bytes> = store
+            .get_opts(&location, opts)
+            .await
+            .unwrap()
+            .into_stream_with_chunk_size(100_000)
+            .try_collect()
+            .await
+            .unwrap();
+        let lens: Vec<usize> = chunks.iter().map(Bytes::len).collect();
+        assert_eq!(lens, vec![100_000, 100_000, 100_000, 33_333]);
+        assert_eq!(
+            chunks.concat(),
+            &data[range.start as usize..range.end as usize]
+        );
+
+        // Empty file returns empty stream
+        let empty = Path::from("empty.bin");
+        store.put(&empty, Bytes::new().into()).await.unwrap();
+        let chunks: Vec<Bytes> = store
+            .get(&empty)
+            .await
+            .unwrap()
+            .into_stream()
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(chunks.is_empty());
+
+        // Truncated file reports an error instead of looping or truncating silently
+        let trunc = Path::from("truncated.bin");
+        store
+            .put(&trunc, vec![42u8; 64 * 1024].into())
+            .await
+            .unwrap();
+        let res = store.get(&trunc).await.unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(root.path().join("truncated.bin"))
+            .unwrap()
+            .set_len(1024)
+            .unwrap();
+        let err = res
+            .into_stream_with_chunk_size(4096)
+            .try_collect::<Vec<Bytes>>()
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Out of range"), "got: {err:?}");
+
+        // Stream payload ignores chunk_size and returns bytes unchanged
+        let mem = crate::memory::InMemory::new();
+        mem.put(&location, Bytes::from_static(b"hello world").into())
+            .await
+            .unwrap();
+        let chunks: Vec<Bytes> = mem
+            .get(&location)
+            .await
+            .unwrap()
+            .into_stream_with_chunk_size(4)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(chunks.concat(), b"hello world");
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "chunk_size must be greater than 0")]
+    async fn into_stream_with_zero_chunk_size_panics() {
+        let root = TempDir::new().unwrap();
+        let store = LocalFileSystem::new_with_prefix(root.path()).unwrap();
+        let location = Path::from("zero_chunk.bin");
+        store
+            .put(&location, Bytes::from_static(b"abc").into())
+            .await
+            .unwrap();
+        let _ = store
+            .get(&location)
+            .await
+            .unwrap()
+            .into_stream_with_chunk_size(0);
     }
 }
 
