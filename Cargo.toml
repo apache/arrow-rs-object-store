@@ -42,7 +42,7 @@ parking_lot = { version = "0.13" }
 percent-encoding = "2.1"
 thiserror = "2.0.2"
 url = "2.2"
-walkdir = { version = "2", optional = true }
+walkdir = { version = "3", optional = true }
 
 # Cloud storage support
 base64 = { version = "0.23", default-features = false, features = ["std"], optional = true }
