@@ -51,10 +51,6 @@ pub struct HttpError {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HttpErrorKind {
-    /// Invalid input prevented the request from being built or signed
-    ///
-    /// Retrying the same input cannot succeed. Will not be automatically retried
-    InvalidRequest,
     /// An error occurred whilst connecting to the remote
     ///
     /// Will be automatically retried
@@ -79,6 +75,10 @@ pub enum HttpErrorKind {
     ///
     /// Will not be automatically retried
     Unknown,
+    /// Invalid input prevented the request from being built or signed
+    ///
+    /// Retrying the same input cannot succeed. Will not be automatically retried
+    InvalidRequest,
 }
 
 impl HttpError {
