@@ -2506,6 +2506,332 @@ mod tests {
             "got: {err:?}"
         );
     }
+
+    #[tokio::test]
+    async fn multipartstore_complete() {
+        let root = TempDir::new().unwrap();
+        let local = LocalFileSystem::new_with_prefix(root.path()).unwrap();
+
+        // creat preexisting content in same directory to assert it is not affected
+        let existing = ("path/to/content", "some content");
+        let existing_loc = Path::from(existing.0);
+        let pay = PutPayload::from_static(existing.1.as_bytes());
+        let _res = local.put(&existing_loc, pay).await.unwrap();
+
+        let multipart = ("path/to/new_content", ["some", "new", "content"]);
+        let multipart_target_loc = Path::from(multipart.0);
+        let pays = multipart
+            .1
+            .iter()
+            .map(|s| PutPayload::from_static(s.as_bytes()));
+
+        let expected_fs_path = root.path().join(multipart.0);
+        assert!(!expected_fs_path.exists(), "target path doesn't exist yet");
+
+        let mpid = local.create_multipart(&multipart_target_loc).await.unwrap();
+        assert!(
+            !expected_fs_path.exists(),
+            "target path is not created when multipart session is created"
+        );
+
+        let mut pids: Vec<PartId> = Vec::new();
+        for (idx, pay) in pays.enumerate() {
+            let pid = local
+                .put_part(&multipart_target_loc, &mpid, idx, pay)
+                .await
+                .unwrap();
+            pids.push(pid);
+            assert!(!expected_fs_path.exists());
+            assert!(
+                !expected_fs_path.exists(),
+                "target path is not created by putting any given part"
+            );
+        }
+
+        local
+            .complete_multipart(&multipart_target_loc, &mpid, pids)
+            .await
+            .unwrap();
+        assert!(
+            expected_fs_path.exists(),
+            "the target path must exist after completing the multipart put"
+        );
+
+        let expected_multipart_contents = multipart.1.join("");
+        let multipart_get = local
+            .get(&multipart_target_loc)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(
+            expected_multipart_contents, multipart_get,
+            "object written by mulitpart write equal to individual parts joined together"
+        );
+
+        let existing_get = local
+            .get(&existing_loc)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(
+            existing.1, existing_get,
+            "existing non-multipart object unaffected by multipart write"
+        );
+
+        for result in std::fs::read_dir(root.path().join("path").join("to")).unwrap() {
+            let dir_entry = result.unwrap();
+            let dir_path = dir_entry.path();
+            let file_name = dir_path.file_name().unwrap().to_str().unwrap();
+            assert!(
+                !file_name.contains("#"),
+                "no file staging files should be left behind"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn multipartstore_concurrent_last_completed_wins() {
+        let root = TempDir::new().unwrap();
+        let local = LocalFileSystem::new_with_prefix(root.path()).unwrap();
+
+        let target_path = Path::from("path/to/new_content");
+        let content_1 = ["my", "super", "cool", "object"];
+        let expected_content_1 = content_1.join("");
+        let payload_1 = content_1
+            .iter()
+            .map(|s| PutPayload::from_static(s.as_bytes()));
+        let mpid1 = local.create_multipart(&target_path).await.unwrap();
+        let mut p1_pids = Vec::new();
+
+        let content_2 = ["a", "very", "boring", "thing"];
+        let expected_content_2 = content_2.join("");
+        let payload_2 = content_2
+            .iter()
+            .map(|s| PutPayload::from_static(s.as_bytes()));
+        let mpid2 = local.create_multipart(&target_path).await.unwrap();
+        let mut p2_pids = Vec::new();
+
+        let aborted_content = ["your mother", "your mother", "your mother"];
+        let aborted_payload = aborted_content
+            .iter()
+            .map(|s| PutPayload::from_static(s.as_bytes()));
+        let mpid_abort = local.create_multipart(&target_path).await.unwrap();
+
+        for (idx, part) in aborted_payload.enumerate() {
+            let _ignored_idx = local.put_part(&target_path, &mpid_abort, idx, part);
+        }
+
+        // alternate part puts to each multipart upload to show that concurrent writes to different
+        // multipart ids doesn't corrupt the completed upload
+        for (idx, (p1_part, p2_part)) in payload_1.zip(payload_2).enumerate() {
+            p1_pids.push(
+                local
+                    .put_part(&target_path, &mpid1, idx, p1_part)
+                    .await
+                    .unwrap(),
+            );
+            p2_pids.push(
+                local
+                    .put_part(&target_path, &mpid2, idx, p2_part)
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        let expected_fs_path = root.path().join("path/to/new_content");
+        local
+            .complete_multipart(&target_path, &mpid1, p1_pids)
+            .await
+            .unwrap();
+        assert!(
+            expected_fs_path.exists(),
+            "the target path must exist after completing the multipart put"
+        );
+        let actual_content = local
+            .get(&target_path)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(
+            expected_content_1, actual_content,
+            "object content must match the expected content"
+        );
+
+        local
+            .abort_multipart(&target_path, &mpid_abort)
+            .await
+            .unwrap();
+
+        let actual_content = local
+            .get(&target_path)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(
+            expected_content_1, actual_content,
+            "abort shouldn't affect content already written to the target path"
+        );
+
+        local
+            .complete_multipart(&target_path, &mpid2, p2_pids)
+            .await
+            .unwrap();
+        assert!(
+            expected_fs_path.exists(),
+            "the target path must exist after completing the multipart put"
+        );
+        let actual_content = local
+            .get(&target_path)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(
+            expected_content_2, actual_content,
+            "object content must match the expected content"
+        );
+    }
+
+    #[tokio::test]
+    async fn multipartstore_abort_does_not_affect_existing_file() {
+        let root = TempDir::new().unwrap();
+        let local = LocalFileSystem::new_with_prefix(root.path()).unwrap();
+
+        // creat preexisting content in same directory to assert it is not affected
+        let existing = ("path/to/content", "some content");
+        let existing_loc = Path::from(existing.0);
+        let pay = PutPayload::from_static(existing.1.as_bytes());
+        let _res = local.put(&existing_loc, pay).await.unwrap();
+
+        let multipart = ("path/to/new_content", ["some", "new", "content"]);
+        let multipart_target_loc = Path::from(multipart.0);
+        let pays = multipart
+            .1
+            .iter()
+            .map(|s| PutPayload::from_static(s.as_bytes()));
+
+        let expected_fs_path = root.path().join(multipart.0);
+        assert!(
+            !expected_fs_path.exists(),
+            "target path doesn't exist at outset of test"
+        );
+
+        let mpid = local.create_multipart(&multipart_target_loc).await.unwrap();
+        // the target filesystem path should not exist before the multipart completes
+        assert!(
+            !expected_fs_path.exists(),
+            "target path is not created when multipart session is created"
+        );
+
+        for (idx, pay) in pays.enumerate() {
+            let _pid = local
+                .put_part(&multipart_target_loc, &mpid, idx, pay)
+                .await
+                .unwrap();
+            assert!(
+                !expected_fs_path.exists(),
+                "target path is not created by putting any given part"
+            );
+        }
+
+        local
+            .abort_multipart(&multipart_target_loc, &mpid)
+            .await
+            .unwrap();
+        assert!(
+            !expected_fs_path.exists(),
+            "target path is not created by abort"
+        );
+
+        let existing_get = local
+            .get(&existing_loc)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(
+            existing.1, existing_get,
+            "existing non-multipart object is unaffected by the abort"
+        );
+
+        // assert there are no staging files (eg files with '#' in them) remaining.
+        for result in std::fs::read_dir(root.path().join("path").join("to")).unwrap() {
+            let dir_entry = result.unwrap();
+            let dir_path = dir_entry.path();
+            let file_name = dir_path.file_name().unwrap().to_str().unwrap();
+            assert!(
+                !file_name.contains("#"),
+                "found unexpected file {}",
+                dir_path.display()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn multipartstore_abort_cleans_up_empty_directories() {
+        let root = TempDir::new().unwrap();
+
+        let local = LocalFileSystem::new_with_prefix(root.path()).unwrap();
+
+        let existing = ("path/existing_content", "some content");
+        let existing_loc = Path::from(existing.0);
+        let pay = PutPayload::from_static(existing.1.as_bytes());
+        let _res = local.put(&existing_loc, pay).await.unwrap();
+
+        let multipart = ("path/to/new/content", ["some", "new", "content"]);
+        let multipart_target_loc = Path::from(multipart.0);
+        let pays = multipart
+            .1
+            .iter()
+            .map(|s| PutPayload::from_static(s.as_bytes()));
+
+        let mpid = local.create_multipart(&multipart_target_loc).await.unwrap();
+
+        for (idx, pay) in pays.enumerate() {
+            let _pid = local
+                .put_part(&multipart_target_loc, &mpid, idx, pay)
+                .await
+                .unwrap();
+        }
+
+        local
+            .abort_multipart(&multipart_target_loc, &mpid)
+            .await
+            .unwrap();
+
+        let existing_get = local
+            .get(&existing_loc)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(
+            existing.1, existing_get,
+            "existing non-multipart object in ancestor directory unaffected by abort"
+        );
+
+        let expected_fs_path = root.path().join("path/to/new");
+        assert!(
+            !expected_fs_path.exists(),
+            "parent directory removed after abort"
+        );
+        let expected_fs_path = root.path().join("path/to");
+        assert!(
+            !expected_fs_path.exists(),
+            "grandparent directory removed after abort"
+        );
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
