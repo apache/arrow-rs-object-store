@@ -17,6 +17,7 @@
 
 //! An object store implementation for a local filesystem
 use std::fs::{File, Metadata, OpenOptions, metadata, symlink_metadata};
+use std::io;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 #[cfg(target_family = "unix")]
@@ -25,8 +26,10 @@ use std::os::unix::fs::FileExt;
 use std::os::windows::fs::FileExt;
 use std::sync::Arc;
 use std::time::SystemTime;
-use std::{collections::BTreeSet, io};
-use std::{collections::VecDeque, path::PathBuf};
+use std::{
+    collections::{BTreeSet, HashSet, VecDeque},
+    path::PathBuf,
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -114,6 +117,9 @@ pub(crate) enum Error {
 
     #[error("Multipart ID {id} for {}", path.display())]
     MultipartUploadNotFound { path: PathBuf, id: String },
+
+    #[error("Part IDs must be provided in ascending order")]
+    MultipartPartIdsOutOfOrder,
 
     #[error("Error seeking file {}: {}", path.display(), source)]
     Seek { source: io::Error, path: PathBuf },
@@ -785,6 +791,47 @@ impl ObjectStore for LocalFileSystem {
     }
 }
 
+fn all_parts(target_path: &std::path::Path, id: &MultipartId) -> Result<HashSet<PathBuf>> {
+    let staging_path = staged_upload_path(target_path, id.as_str());
+    let Some(dir) = staging_path.parent() else {
+        return Ok(Default::default());
+    };
+
+    let id = id.to_string();
+    let mut bts = HashSet::new();
+    for entry in std::fs::read_dir(dir).map_err(|source| Error::UnableToReadDirectory {
+        source,
+        dir: dir.to_owned(),
+    })? {
+        let dir_entry = entry
+            .map_err(|source| Error::UnableToReadDirectory {
+                source,
+                dir: dir.to_owned(),
+            })?
+            .path();
+        if dir_entry == staging_path {
+            continue;
+        }
+
+        let file_name = dir_entry.file_name().and_then(|os| os.to_str());
+        let Some(file_name) = file_name else {
+            continue;
+        };
+        let mut filename_parts = file_name.splitn(3, '#');
+        let _base = filename_parts.next();
+        let Some(multipart_id) = filename_parts.next() else {
+            continue;
+        };
+        if multipart_id != id {
+            continue;
+        }
+        if filename_parts.next().is_some() {
+            bts.insert(dir_entry);
+        }
+    }
+    Ok(bts)
+}
+
 #[async_trait]
 impl MultipartStore for LocalFileSystem {
     async fn create_multipart(&self, path: &Path) -> Result<MultipartId> {
@@ -849,6 +896,9 @@ impl MultipartStore for LocalFileSystem {
         id: &MultipartId,
         parts: Vec<PartId>,
     ) -> Result<PutResult> {
+        if !parts.is_sorted_by_key(|p| &p.content_id) {
+            return Err(Error::MultipartPartIdsOutOfOrder.into());
+        }
         let target_path = self.path_to_filesystem(location)?;
         let staging_path = staged_upload_path(&target_path, id);
         if !staging_path.exists() {
@@ -871,12 +921,14 @@ impl MultipartStore for LocalFileSystem {
 
         let id = id.clone();
         maybe_spawn_blocking(move || {
+            let mut all_parts = all_parts(&target_path, &id)?;
             for part in parts {
                 let part_path = staged_upload_part_path(
                     &target_path,
                     id.to_string().as_str(),
                     part.content_id.as_str(),
                 );
+                all_parts.remove(&part_path);
                 let mut part_file =
                     OpenOptions::new()
                         .read(true)
@@ -901,6 +953,10 @@ impl MultipartStore for LocalFileSystem {
                     source,
                     path: part_path,
                 })?;
+            }
+            for path in all_parts.into_iter() {
+                std::fs::remove_file(&path)
+                    .map_err(|source| Error::UnableToDeleteFile { source, path })?;
             }
             let metadata = staging_file.metadata().map_err(|e| Error::Metadata {
                 source: e.into(),
@@ -2831,6 +2887,89 @@ mod tests {
             !expected_fs_path.exists(),
             "grandparent directory removed after abort"
         );
+    }
+
+    #[tokio::test]
+    async fn multipartstore_invalid_parts_on_complete() {
+        let root = TempDir::new().unwrap();
+        let local = LocalFileSystem::new_with_prefix(root.path()).unwrap();
+
+        // creat preexisting content in same directory to assert it is not affected
+        let existing = ("path/to/content", "some content");
+        let existing_loc = Path::from(existing.0);
+        let pay = PutPayload::from_static(existing.1.as_bytes());
+        let _res = local.put(&existing_loc, pay).await.unwrap();
+
+        let multipart = ("path/to/new_content", ["some", "new", "content"]);
+        let multipart_target_loc = Path::from(multipart.0);
+        let pays = multipart
+            .1
+            .iter()
+            .map(|s| PutPayload::from_static(s.as_bytes()));
+
+        let expected_fs_path = root.path().join(multipart.0);
+        assert!(!expected_fs_path.exists(), "target path doesn't exist yet");
+
+        let mpid = local.create_multipart(&multipart_target_loc).await.unwrap();
+        assert!(
+            !expected_fs_path.exists(),
+            "target path is not created when multipart session is created"
+        );
+
+        let mut part_ids: Vec<PartId> = Vec::new();
+        for (idx, pay) in pays.enumerate() {
+            let part_id = local
+                .put_part(&multipart_target_loc, &mpid, idx, pay)
+                .await
+                .unwrap();
+            part_ids.push(part_id);
+            assert!(!expected_fs_path.exists());
+            assert!(
+                !expected_fs_path.exists(),
+                "target path is not created by putting any given part"
+            );
+        }
+
+        // try out-of-order part_ids
+        let mut out_of_order = part_ids.clone();
+        let last = out_of_order.pop().unwrap();
+        out_of_order.insert(0, last);
+
+        let err = local
+            .complete_multipart(&multipart_target_loc, &mpid, out_of_order)
+            .await
+            .expect_err("must get an error");
+
+        let super::super::Error::Generic { source, .. } = err else {
+            panic!("unexpected local::Error variant");
+        };
+
+        let err = <dyn std::error::Error>::downcast::<Error>(source).expect("must be local::Error");
+
+        match *err {
+            Error::MultipartPartIdsOutOfOrder => (),
+            _ => panic!("unexpected object_store::Error"),
+        }
+
+        // missing part IDs are allowed
+        let mut missing_last = part_ids.clone();
+        let _ = missing_last.pop().unwrap();
+
+        let _ = local
+            .complete_multipart(&multipart_target_loc, &mpid, missing_last)
+            .await
+            .expect("this succeeds");
+
+        // ...but we need to check that all part files are removed
+        for result in std::fs::read_dir(root.path().join("path").join("to")).unwrap() {
+            let dir_entry = result.unwrap();
+            let dir_path = dir_entry.path();
+            let file_name = dir_path.file_name().unwrap().to_str().unwrap();
+            assert!(
+                !file_name.contains("#"),
+                "no file staging files should be left behind"
+            );
+        }
     }
 }
 
