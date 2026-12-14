@@ -27,7 +27,7 @@ use std::os::windows::fs::FileExt;
 use std::sync::Arc;
 use std::time::SystemTime;
 use std::{
-    collections::{BTreeSet, HashSet, VecDeque},
+    collections::{BTreeSet, VecDeque},
     path::PathBuf,
 };
 
@@ -791,14 +791,14 @@ impl ObjectStore for LocalFileSystem {
     }
 }
 
-fn all_parts(target_path: &std::path::Path, id: &MultipartId) -> Result<HashSet<PathBuf>> {
+fn all_parts(target_path: &std::path::Path, id: &MultipartId) -> Result<BTreeSet<PathBuf>> {
     let staging_path = staged_upload_path(target_path, id.as_str());
     let Some(dir) = staging_path.parent() else {
         return Ok(Default::default());
     };
 
     let id = id.to_string();
-    let mut bts = HashSet::new();
+    let mut bts = BTreeSet::new();
     for entry in std::fs::read_dir(dir).map_err(|source| Error::UnableToReadDirectory {
         source,
         dir: dir.to_owned(),
@@ -981,45 +981,11 @@ impl MultipartStore for LocalFileSystem {
         let config = Arc::clone(&self.config);
         let fsync = self.fsync;
         maybe_spawn_blocking(move || {
-            let dir = target_path
-                .parent()
-                .ok_or_else(|| Error::UnableToGetParentDir {
-                    path: target_path.clone(),
-                })?;
+            let all_parts = all_parts(&target_path, &id)?;
 
-            for entry in std::fs::read_dir(dir).map_err(|source| Error::UnableToReadDirectory {
-                source,
-                dir: dir.to_owned(),
-            })? {
-                let dir_entry = entry.map_err(|source| Error::UnableToReadDirectory {
-                    source,
-                    dir: dir.to_owned(),
-                })?;
-
-                // skip the top-level multipart staging path file so that we can call
-                // LocalFileSystem::delete_location to properly remove all empty directories
-                if dir_entry.path() == staging_path {
-                    continue;
-                }
-
-                let file_name = dir_entry.file_name();
-                let Some(file_name) = file_name.to_str() else {
-                    continue;
-                };
-                let mut fn_parts = file_name.splitn(3, '#');
-                let _base = fn_parts.next();
-                let Some(multipart_id) = fn_parts.next() else {
-                    continue;
-                };
-                if multipart_id != id {
-                    continue;
-                }
-                std::fs::remove_file(dir_entry.path()).map_err(|source| {
-                    Error::UnableToDeleteFile {
-                        source,
-                        path: dir_entry.path(),
-                    }
-                })?;
+            for path in all_parts.into_iter() {
+                std::fs::remove_file(&path)
+                    .map_err(|source| Error::UnableToDeleteFile { source, path })?;
             }
 
             Self::delete_fs_path(config, true, &staging_path, fsync)?;
