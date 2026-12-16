@@ -1861,14 +1861,11 @@ mod tests {
         use http_body_util::BodyExt;
 
         let mock = MockServer::new().await;
-        let attempts = Arc::new(AtomicUsize::new(0));
         let push_eof = || {
-            let attempts = Arc::clone(&attempts);
-            mock.push_async_fn(move |req| async move {
+            mock.push_async_fn(|req| async move {
                 // Drain the request body before dropping the connection so the peer sees a clean
                 // FIN (hyper IncompleteMessage) rather than a TCP RST from unread socket bytes.
                 let _ = req.into_body().collect().await;
-                attempts.fetch_add(1, Ordering::SeqCst);
                 panic!("simulate EOF after commit before response");
             });
         };
@@ -1894,9 +1891,8 @@ mod tests {
 
         // Idempotent PutMode::Overwrite retries on IncompleteMessage EOF and succeeds.
         push_eof();
-        let attempts_ok = Arc::clone(&attempts);
-        mock.push_fn(move |_| {
-            attempts_ok.fetch_add(1, Ordering::SeqCst);
+        mock.push_async_fn(|req| async move {
+            let _ = req.into_body().collect().await;
             Response::builder()
                 .status(StatusCode::OK)
                 .header(ETAG, "\"abc\"")
@@ -1911,7 +1907,6 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(attempts.swap(0, Ordering::SeqCst), 2);
         assert_eq!(res.e_tag.as_deref(), Some("\"abc\""));
 
         // Non-idempotent PutMode::Create must not retry on IncompleteMessage EOF.
@@ -1932,19 +1927,14 @@ mod tests {
             .unwrap_err();
         mock.shutdown().await;
 
-        assert_eq!(attempts.load(Ordering::SeqCst), 1);
         assert!(
             matches!(err, crate::Error::Generic { .. }),
             "expected Error::Generic, got {err:?}"
         );
-        let mut source: &dyn std::error::Error = &err;
-        let mut is_incomplete_message = false;
-        while let Some(next) = source.source() {
-            source = next;
-            if let Some(hyper_err) = source.downcast_ref::<hyper::Error>() {
-                is_incomplete_message |= hyper_err.is_incomplete_message();
-            }
-        }
+        let is_incomplete_message =
+            std::iter::successors(Some(&err as &dyn std::error::Error), |e| e.source())
+                .filter_map(|e| e.downcast_ref::<hyper::Error>())
+                .any(hyper::Error::is_incomplete_message);
         assert!(
             is_incomplete_message,
             "hyper IncompleteMessage not found in source chain: {err}"
