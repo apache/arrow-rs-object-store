@@ -51,7 +51,6 @@ use http::header::{
     CONTENT_TYPE,
 };
 use http::{HeaderMap, HeaderName, Method};
-use itertools::Itertools;
 use percent_encoding::{PercentEncode, utf8_percent_encode};
 use quick_xml::events::{self as xml_events};
 use serde::{Deserialize, Serialize};
@@ -177,7 +176,7 @@ struct DeletedObject {
     key: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "PascalCase", rename = "Error")]
 struct DeleteError {
     key: String,
@@ -628,12 +627,21 @@ impl S3Client {
         let mut results: Vec<Result<Path>> = paths.iter().cloned().map(Ok).collect();
         for content in response.content.into_iter() {
             if let DeleteObjectResult::Error(error) = content {
-                let path =
-                    Path::parse(&error.key).map_err(|err| Error::InvalidDeleteObjectsResponse {
-                        source: Box::new(err),
-                    })?;
-                let i = paths.iter().find_position(|&p| p == &path).unwrap().0;
-                results[i] = Err(Error::from(error).into());
+                let mut matched = false;
+                for (i, requested) in paths.iter().enumerate() {
+                    if requested.as_ref() == error.key.as_str() {
+                        if results[i].is_ok() {
+                            results[i] = Err(Error::from(error.clone()).into());
+                        }
+                        matched = true;
+                    }
+                }
+                if !matched {
+                    return Err(Error::InvalidDeleteObjectsResponse {
+                        source: format!("error for unknown key: {}", error.key).into(),
+                    }
+                    .into());
+                }
             }
         }
 
@@ -1239,6 +1247,74 @@ mod tests {
         let result = client.bulk_delete_request(vec![Path::from("test")]).await;
 
         assert!(result.is_ok());
+        mock.shutdown().await;
+    }
+
+    #[cfg(all(feature = "reqwest", feature = "md-5"))]
+    #[tokio::test]
+    async fn test_bulk_delete_duplicate_and_unknown_error_keys() {
+        let mock = MockServer::new().await;
+        let err_entry =
+            "<Error><Key>a</Key><Code>AccessDenied</Code><Message>Denied</Message></Error>";
+        mock.push(Response::new(format!(
+            "<DeleteResult><Deleted><Key>b</Key></Deleted>{err_entry}</DeleteResult>"
+        )));
+        mock.push(Response::new(format!(
+            "<DeleteResult><Deleted><Key>b</Key></Deleted>{err_entry}{err_entry}</DeleteResult>"
+        )));
+
+        let store = make_store(&mock, false, false);
+
+        for _ in 0..2 {
+            let results = store
+                .client
+                .bulk_delete_request(vec![Path::from("a"), Path::from("b"), Path::from("a")])
+                .await
+                .unwrap();
+            assert_eq!(results.len(), 3);
+            assert_eq!(results[1].as_ref().unwrap(), &Path::from("b"));
+            for result in [&results[0], &results[2]] {
+                let err = result.as_ref().unwrap_err().to_string();
+                assert!(
+                    err.contains("AccessDenied") && err.contains("for key a:"),
+                    "{err}"
+                );
+            }
+        }
+
+        for expected_key in ["unknown", "/a", "a/"] {
+            mock.push(Response::new(format!(
+                "<DeleteResult><Error><Key>{expected_key}</Key><Code>AccessDenied</Code><Message>Denied</Message></Error></DeleteResult>"
+            )));
+            let err = store
+                .client
+                .bulk_delete_request(vec![Path::from("a")])
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("unknown key: {expected_key}")),
+                "unexpected error: {err}"
+            );
+        }
+
+        mock.push(Response::new(
+            "<DeleteResult><Deleted><Key>a</Key></Deleted><Error><Key>a/</Key><Code>AccessDenied</Code><Message>Denied</Message></Error></DeleteResult>"
+                .to_string(),
+        ));
+        let results = store
+            .client
+            .bulk_delete_request(vec![Path::from("a"), Path::from("a").join("")])
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].as_ref().unwrap(), &Path::from("a"));
+        let err = results[1].as_ref().unwrap_err().to_string();
+        assert!(
+            err.contains("AccessDenied") && err.contains("for key a/:"),
+            "{err}"
+        );
+
         mock.shutdown().await;
     }
 
