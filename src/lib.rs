@@ -560,7 +560,7 @@
 //! | `gcp` | `gcp-base` + `reqwest` + `aws-lc-rs` | Google Cloud Storage with the built-in HTTP transport. |
 //! | `http` | `http-base` + `reqwest` + `aws-lc-rs` | HTTP/WebDAV with the built-in HTTP transport. |
 //! | `aws-base` | `aws-core` + `md-5` | S3 with bulk delete and SSE-C. Supply your own [`HttpConnector`] and [`client::CryptoProvider`]. |
-//! | `aws-core` | `cloud-base` + `crc-fast` | S3 without `md-5`, `reqwest`, or a bundled signing provider. Without MD5 support, deletes use single-object requests and SSE-C is unavailable. |
+//! | `aws-core` | `cloud-base` + `crc-fast` | S3 without `md-5`, `reqwest`, or a bundled signing provider. Without MD5 support, only S3 Express can use bulk delete and SSE-C is unavailable. |
 //! | `azure-base` |  | Azure without `reqwest` or crypto; supply your own [`HttpConnector`] and [`client::CryptoProvider`]. |
 //! | `gcp-base` |  | GCS without `reqwest` or crypto; supply your own [`HttpConnector`] and [`client::CryptoProvider`]. |
 //! | `http-base` |  | HTTP/WebDAV without `reqwest`; supply your own [`HttpConnector`]. |
