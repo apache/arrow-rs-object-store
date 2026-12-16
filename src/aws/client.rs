@@ -627,14 +627,12 @@ impl S3Client {
         let mut results: Vec<Result<Path>> = paths.iter().cloned().map(Ok).collect();
         for content in response.content.into_iter() {
             if let DeleteObjectResult::Error(error) = content {
-                let path =
-                    Path::parse(&error.key).map_err(|err| Error::InvalidDeleteObjectsResponse {
-                        source: Box::new(err),
-                    })?;
                 let mut matched = false;
                 for (i, requested) in paths.iter().enumerate() {
-                    if requested == &path {
-                        results[i] = Err(Error::from(error.clone()).into());
+                    if requested.as_ref() == error.key.as_str() {
+                        if results[i].is_ok() {
+                            results[i] = Err(Error::from(error.clone()).into());
+                        }
                         matched = true;
                     }
                 }
@@ -1259,37 +1257,62 @@ mod tests {
         let err_entry =
             "<Error><Key>a</Key><Code>AccessDenied</Code><Message>Denied</Message></Error>";
         mock.push(Response::new(format!(
+            "<DeleteResult><Deleted><Key>b</Key></Deleted>{err_entry}</DeleteResult>"
+        )));
+        mock.push(Response::new(format!(
             "<DeleteResult><Deleted><Key>b</Key></Deleted>{err_entry}{err_entry}</DeleteResult>"
         )));
-        mock.push(Response::new(
-            "<DeleteResult><Error><Key>unknown</Key><Code>AccessDenied</Code><Message>Denied</Message></Error></DeleteResult>"
-                .to_string(),
-        ));
 
         let store = make_store(&mock, false, false);
 
-        // Duplicate failing keys mark every matching slot while preserving successes.
-        let results = store
-            .client
-            .bulk_delete_request(vec![Path::from("a"), Path::from("b"), Path::from("a")])
-            .await
-            .unwrap();
-        assert_eq!(results.len(), 3);
-        assert_eq!(results[1].as_ref().unwrap(), &Path::from("b"));
-        for result in [&results[0], &results[2]] {
-            let err = result.as_ref().unwrap_err().to_string();
-            assert!(err.contains("AccessDenied") && err.contains("a"), "{err}");
+        for _ in 0..2 {
+            let results = store
+                .client
+                .bulk_delete_request(vec![Path::from("a"), Path::from("b"), Path::from("a")])
+                .await
+                .unwrap();
+            assert_eq!(results.len(), 3);
+            assert_eq!(results[1].as_ref().unwrap(), &Path::from("b"));
+            for result in [&results[0], &results[2]] {
+                let err = result.as_ref().unwrap_err().to_string();
+                assert!(
+                    err.contains("AccessDenied") && err.contains("for key a:"),
+                    "{err}"
+                );
+            }
         }
 
-        // Unknown error keys return InvalidDeleteObjectsResponse instead of panicking.
-        let err = store
+        for expected_key in ["unknown", "/a", "a/"] {
+            mock.push(Response::new(format!(
+                "<DeleteResult><Error><Key>{expected_key}</Key><Code>AccessDenied</Code><Message>Denied</Message></Error></DeleteResult>"
+            )));
+            let err = store
+                .client
+                .bulk_delete_request(vec![Path::from("a")])
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("unknown key: {expected_key}")),
+                "unexpected error: {err}"
+            );
+        }
+
+        mock.push(Response::new(
+            "<DeleteResult><Deleted><Key>a</Key></Deleted><Error><Key>a/</Key><Code>AccessDenied</Code><Message>Denied</Message></Error></DeleteResult>"
+                .to_string(),
+        ));
+        let results = store
             .client
-            .bulk_delete_request(vec![Path::from("a")])
+            .bulk_delete_request(vec![Path::from("a"), Path::from("a").join("")])
             .await
-            .unwrap_err();
+            .unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].as_ref().unwrap(), &Path::from("a"));
+        let err = results[1].as_ref().unwrap_err().to_string();
         assert!(
-            err.to_string().contains("unknown key: unknown"),
-            "unexpected error: {err}"
+            err.contains("AccessDenied") && err.contains("for key a/:"),
+            "{err}"
         );
 
         mock.shutdown().await;
