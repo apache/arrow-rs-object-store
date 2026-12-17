@@ -1214,13 +1214,16 @@ pub(crate) fn chunked_stream(
                 }
 
                 let to_read = remaining.min(chunk_size as u64);
-                let cap = usize::try_from(to_read).map_err(|_e| Error::InvalidRange {
-                    source: InvalidGetRange::TooLarge {
-                        requested: to_read,
-                        max: usize::MAX as u64,
-                    },
-                })?;
-                let mut buffer = Vec::with_capacity(cap);
+                if to_read > isize::MAX as u64 {
+                    return Err(Error::InvalidRange {
+                        source: InvalidGetRange::TooLarge {
+                            requested: to_read,
+                            max: isize::MAX as u64,
+                        },
+                    }
+                    .into());
+                }
+                let mut buffer = Vec::with_capacity(to_read as usize);
                 let read = (&mut file)
                     .take(to_read)
                     .read_to_end(&mut buffer)
@@ -2373,6 +2376,53 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(chunks.concat(), b"hello world");
+    }
+
+    #[tokio::test]
+    async fn into_stream_rejects_chunk_exceeding_isize_max() {
+        let root = TempDir::new().unwrap();
+        let store = LocalFileSystem::new_with_prefix(root.path()).unwrap();
+        let location = Path::from("oversized.bin");
+        store
+            .put(&location, Bytes::from_static(b"abc").into())
+            .await
+            .unwrap();
+
+        // A large chunk_size is bounded by remaining and succeeds without over-allocating
+        let chunks: Vec<Bytes> = store
+            .get(&location)
+            .await
+            .unwrap()
+            .into_stream_with_chunk_size(usize::MAX)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(chunks.concat(), b"abc");
+
+        // When both remaining and chunk_size exceed isize::MAX, reject before allocating
+        let mut res = store.get(&location).await.unwrap();
+        let over_limit = isize::MAX as u64 + 1;
+        res.range = 0..over_limit;
+        let err = res
+            .into_stream_with_chunk_size(over_limit as usize)
+            .try_collect::<Vec<Bytes>>()
+            .await
+            .unwrap_err();
+        match err {
+            crate::Error::Generic { store, source } => {
+                assert_eq!(store, "LocalFileSystem");
+                match source.downcast_ref::<Error>() {
+                    Some(Error::InvalidRange {
+                        source: InvalidGetRange::TooLarge { requested, max },
+                    }) => {
+                        assert_eq!(*requested, over_limit);
+                        assert_eq!(*max, isize::MAX as u64);
+                    }
+                    other => panic!("unexpected local error: {other:?}"),
+                }
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     #[tokio::test]
