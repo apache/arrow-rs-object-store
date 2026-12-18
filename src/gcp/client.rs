@@ -183,6 +183,8 @@ pub(crate) struct GoogleCloudStorageConfig {
 
     pub bucket_name: String,
 
+    pub user_project: Option<String>,
+
     pub retry_config: RetryConfig,
 
     pub client_options: ClientOptions,
@@ -510,6 +512,15 @@ impl GoogleCloudStorageClient {
         Ok(hex_encode(&signed_blob))
     }
 
+    // Restrict billing to storage requests, excluding credential and IAM requests.
+    fn storage_request(&self, method: Method, url: String) -> HttpRequestBuilder {
+        let request = self.client.request(method, url);
+        match &self.config.user_project {
+            Some(project) => request.header("x-goog-user-project", project.as_str()),
+            None => request,
+        }
+    }
+
     pub(crate) fn object_url(&self, path: &Path) -> String {
         let encoded = utf8_percent_encode(path.as_ref(), NON_ALPHANUMERIC);
         format!(
@@ -522,7 +533,7 @@ impl GoogleCloudStorageClient {
     ///
     /// Returns the new ETag
     pub(crate) fn request<'a>(&'a self, method: Method, path: &'a Path) -> Request<'a> {
-        let builder = self.client.request(method, self.object_url(path));
+        let builder = self.storage_request(method, self.object_url(path));
 
         Request {
             path,
@@ -641,8 +652,7 @@ impl GoogleCloudStorageClient {
         let credential = self.get_credential().await?;
         let url = self.object_url(path);
 
-        self.client
-            .request(Method::DELETE, &url)
+        self.storage_request(Method::DELETE, url)
             .with_bearer_auth(credential.as_deref())
             .header(CONTENT_TYPE, "application/octet-stream")
             .header(CONTENT_LENGTH, "0")
@@ -686,8 +696,7 @@ impl GoogleCloudStorageClient {
             .replace("&quot;", "\"");
 
         let response = self
-            .client
-            .request(Method::POST, &url)
+            .storage_request(Method::POST, url)
             .with_bearer_auth(credential.as_deref())
             .query(&[("uploadId", upload_id)])
             .body(data)
@@ -768,9 +777,12 @@ impl GoogleCloudStorageClient {
         let body = self.build_bulk_delete_body(&boundary, &paths);
 
         let url = format!("{}/batch/storage/v1", self.config.base_url);
-        let response = self
-            .client
-            .post(&url)
+        let mut request = self.storage_request(Method::POST, url);
+        // The JSON API applies the outer query parameters to each subrequest.
+        if let Some(project) = &self.config.user_project {
+            request = request.query(&[("userProject", project)]);
+        }
+        let response = request
             .header(
                 CONTENT_TYPE,
                 HeaderValue::from_str(&format!("multipart/mixed; boundary={boundary}")).unwrap(),
@@ -802,8 +814,7 @@ impl GoogleCloudStorageClient {
         let source = format!("{}/{}", self.bucket_name_encoded, from);
 
         let mut builder = self
-            .client
-            .request(Method::PUT, url)
+            .storage_request(Method::PUT, url)
             .header("x-goog-copy-source", source);
 
         let if_not_exists = match mode {
@@ -868,7 +879,7 @@ impl GetClient for GoogleCloudStorageClient {
             false => Method::GET,
         };
 
-        let mut request = self.client.request(method, url);
+        let mut request = self.storage_request(method, url);
 
         if let Some(version) = &options.version {
             request = request.query(&[("generation", version)]);
@@ -929,8 +940,7 @@ impl ListClient for Arc<GoogleCloudStorageClient> {
         }
 
         let response = self
-            .client
-            .request(Method::GET, url)
+            .storage_request(Method::GET, url)
             .extensions(opts.extensions)
             .query(&query)
             .with_bearer_auth(credential.as_deref())
@@ -1003,6 +1013,98 @@ mod tests {
         }
         body.push_str(&format!("--{BOUNDARY}--\r\n"));
         body
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn test_user_project_requests() {
+        use crate::multipart::MultipartStore;
+
+        for project in [None, Some("my-billing-project")] {
+            let mock = MockServer::new().await;
+            let mut builder = GoogleCloudStorageBuilder::new()
+                .with_bucket_name("bucket")
+                .with_base_url(mock.url())
+                .with_bearer_token("token");
+            if let Some(project) = project {
+                builder = builder.with_user_project(project);
+            }
+            let store = builder.build().unwrap();
+            let path = Path::from("object");
+            let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let responses = [
+                ("GET", ""),
+                ("HEAD", ""),
+                ("PUT", ""),
+                ("DELETE", ""),
+                ("GET", "<ListBucketResult/>"),
+                ("PUT", ""),
+                (
+                    "POST",
+                    "<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>",
+                ),
+                ("PUT", ""),
+                (
+                    "POST",
+                    "<CompleteMultipartUploadResult><ETag>tag</ETag></CompleteMultipartUploadResult>",
+                ),
+                ("DELETE", ""),
+                ("POST", ""),
+            ];
+            for (_, body) in responses {
+                let requests = Arc::clone(&requests);
+                mock.push_fn(move |req| {
+                    let batch = req.uri().path() == "/batch/storage/v1";
+                    requests.lock().push(req.into_parts().0);
+                    if batch {
+                        return Response::builder()
+                            .header(
+                                CONTENT_TYPE,
+                                format!("multipart/mixed; boundary={BOUNDARY}"),
+                            )
+                            .body(batch_response_body(&[("batch+0", "204 No Content", "")]))
+                            .unwrap();
+                    }
+                    Response::builder()
+                        .header("etag", "tag")
+                        .header("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT")
+                        .header(CONTENT_LENGTH, body.len())
+                        .body(body.to_string())
+                        .unwrap()
+                });
+            }
+            store.get(&path).await.unwrap();
+            store.head(&path).await.unwrap();
+            store.put(&path, PutPayload::new()).await.unwrap();
+            store.client.delete_request(&path).await.unwrap();
+            store.list(None).try_collect::<Vec<_>>().await.unwrap();
+            store.copy(&path, &Path::from("copy")).await.unwrap();
+            let id = store.create_multipart(&path).await.unwrap();
+            let part = store.put_part(&path, &id, 0, "data".into()).await.unwrap();
+            store
+                .complete_multipart(&path, &id, vec![part])
+                .await
+                .unwrap();
+            store.abort_multipart(&path, &"other".into()).await.unwrap();
+            store.delete(&path).await.unwrap();
+            mock.shutdown().await;
+
+            let requests = requests.lock();
+            assert_eq!(requests.len(), responses.len());
+            for (req, (method, _)) in requests.iter().zip(responses) {
+                assert_eq!(req.method, method);
+                let values = req.headers.get_all("x-goog-user-project");
+                assert!(
+                    values.iter().map(|v| v.to_str().unwrap()).eq(project),
+                    "{}",
+                    req.uri
+                );
+            }
+            assert_eq!(
+                requests.last().unwrap().uri.query(),
+                project.map(|_| "userProject=my-billing-project")
+            );
+        }
     }
 
     #[test]

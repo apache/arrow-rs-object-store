@@ -1045,6 +1045,86 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "reqwest", any(feature = "aws-lc-rs", feature = "ring")))]
+    #[tokio::test]
+    async fn signed_url_user_project() {
+        use crate::gcp::GoogleCloudStorageBuilder;
+        use crate::signer::{SignedUrlOptions, Signer as _};
+
+        // Return the canonical request hash so we can check exactly what was signed.
+        struct HashSigner;
+        impl Signer for HashSigner {
+            fn sign(&self, input: &[u8]) -> crate::Result<Vec<u8>> {
+                Ok(input.rsplit(|b| *b == b'\n').next().unwrap().to_vec())
+            }
+        }
+
+        let builder = GoogleCloudStorageBuilder::new()
+            .with_bucket_name("bucket")
+            .with_bearer_token("token")
+            .with_signing_credentials(Arc::new(StaticCredentialProvider::new(
+                GcpSigningCredential {
+                    email: "test@example.com".into(),
+                    private_key: Some(ServiceAccountKey::new(Box::new(HashSigner))),
+                },
+            )));
+        let path = crate::path::Path::from("object");
+        let ttl = Duration::from_secs(60);
+        let opts = SignedUrlOptions::new().with_query([("generation", "1")]);
+        let crypto = crate::client::crypto_provider(None).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("host", DEFAULT_GCS_SIGN_BLOB_HOST.parse().unwrap());
+        let signature = |url: &Url| {
+            let request = GCSAuthorizer::canonicalize_request(url, &Method::GET, &headers);
+            hex_encode(hex_digest(crypto, request.as_bytes()).unwrap().as_bytes())
+        };
+
+        for project in [None, Some("my-billing-project")] {
+            let mut builder = builder.clone();
+            if let Some(project) = project {
+                builder = builder.with_user_project(project);
+            }
+            let store = builder.build().unwrap();
+            let plain = store.signed_url(Method::GET, &path, ttl).await.unwrap();
+            let extra = store
+                .signed_url_opts(Method::GET, &path, ttl, &opts)
+                .await
+                .unwrap();
+            assert!(
+                extra
+                    .query_pairs()
+                    .any(|(k, v)| k == "generation" && v == "1")
+            );
+            for url in [plain, extra] {
+                let projects = url
+                    .query_pairs()
+                    .filter(|(k, _)| k == "userProject")
+                    .map(|(_, v)| v);
+                assert!(projects.eq(project));
+                let (unsigned, actual) = url.as_str().rsplit_once("&X-Goog-Signature=").unwrap();
+                assert_eq!(signature(&Url::parse(unsigned).unwrap()), actual);
+                if let Some(project) = project {
+                    let changed = Url::parse(&unsigned.replace(project, "other-project")).unwrap();
+                    assert_ne!(signature(&changed), actual);
+                }
+            }
+            let explicit = SignedUrlOptions::new().with_query([("userProject", "other-project")]);
+            let result = store
+                .signed_url_opts(Method::GET, &path, ttl, &explicit)
+                .await;
+            if project.is_some() {
+                assert!(result.unwrap_err().to_string().contains("userProject"));
+            } else {
+                assert!(
+                    result
+                        .unwrap()
+                        .as_str()
+                        .contains("userProject=other-project")
+                );
+            }
+        }
+    }
+
     #[test]
     fn signed_url_hex_encodes_local_signature_bytes() {
         let signing_credential = Arc::new(GcpSigningCredential {
@@ -1067,6 +1147,7 @@ mod tests {
             client_options: ClientOptions::default(),
             skip_signature: false,
             disable_bulk_delete: false,
+            user_project: None,
         };
         let client =
             GoogleCloudStorageClient::new(config, HttpClient::new(UnusedHttpService)).unwrap();
@@ -1113,6 +1194,7 @@ mod tests {
             client_options: ClientOptions::default(),
             skip_signature: false,
             disable_bulk_delete: false,
+            user_project: None,
         };
         let client =
             GoogleCloudStorageClient::new(config, HttpClient::new(UnusedHttpService)).unwrap();
@@ -1233,6 +1315,7 @@ x-goog-meta-reviewer:jane,john"
             client_options: ClientOptions::default(),
             skip_signature: false,
             disable_bulk_delete: false,
+            user_project: None,
         };
 
         let path = crate::path::Path::from("data/year=2026/month=12/day=03/file.parquet");
@@ -1323,6 +1406,7 @@ x-goog-meta-reviewer:jane,john"
             client_options: ClientOptions::default(),
             skip_signature: false,
             disable_bulk_delete: false,
+            user_project: None,
         };
 
         let path = crate::path::Path::parse("a b/100%.bin").unwrap();

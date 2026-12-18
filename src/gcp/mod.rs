@@ -371,6 +371,9 @@ impl Signer for GoogleCloudStorage {
     /// `extra_query` lets callers sign query parameters the recipient must send, and
     /// `signed_headers` binds request headers (e.g. `content-type`) to the signature; the
     /// recipient must send exactly these headers and values.
+    ///
+    /// If a billing project is [configured](GoogleCloudStorageBuilder::with_user_project),
+    /// `extra_query` must not also specify `userProject`.
     async fn signed_url_opts(
         &self,
         method: Method,
@@ -400,6 +403,20 @@ impl Signer for GoogleCloudStorage {
             store: STORE,
             source: format!("Unable to parse url {path_url}: {e}").into(),
         })?;
+
+        if let Some(project) = &config.user_project {
+            if options
+                .extra_query
+                .iter()
+                .any(|(key, _)| key == "userProject")
+            {
+                return Err(crate::Error::Generic {
+                    store: STORE,
+                    source: "userProject is already configured on the GCS client".into(),
+                });
+            }
+            url.query_pairs_mut().append_pair("userProject", project);
+        }
 
         let signing_credentials = self.signing_credentials().get_credential().await?;
         let authorizer = GCSAuthorizer::new(signing_credentials);
