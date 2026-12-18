@@ -44,6 +44,9 @@ enum Error {
     #[error("Missing bucket name")]
     MissingBucketName {},
 
+    #[error("Invalid user_project: expected a non-empty project ID using visible ASCII characters")]
+    InvalidUserProject,
+
     #[error("One of service account path or service account key may be provided.")]
     ServiceAccountPathAndKeyProvided,
 
@@ -98,6 +101,8 @@ impl From<Error> for crate::Error {
 pub struct GoogleCloudStorageBuilder {
     /// Bucket name
     bucket_name: Option<String>,
+    /// Billing project for Requester Pays
+    user_project: Option<String>,
     /// Url
     url: Option<String>,
     /// Base URL
@@ -178,6 +183,13 @@ pub enum GoogleConfigKey {
     /// - `base_url`
     BaseUrl,
 
+    /// Billing project for [Requester Pays](GoogleCloudStorageBuilder::with_user_project).
+    ///
+    /// Supported keys:
+    /// - `google_user_project`
+    /// - `user_project`
+    UserProject,
+
     /// Application credentials path
     ///
     /// See [`GoogleCloudStorageBuilder::with_application_credentials`].
@@ -223,6 +235,7 @@ impl AsRef<str> for GoogleConfigKey {
             Self::ServiceAccountKey => "google_service_account_key",
             Self::Bucket => "google_bucket",
             Self::BaseUrl => "google_base_url",
+            Self::UserProject => "google_user_project",
             Self::ApplicationCredentials => "google_application_credentials",
             Self::BearerToken => "google_bearer_token",
             Self::SkipSignature => "google_skip_signature",
@@ -244,6 +257,7 @@ impl FromStr for GoogleConfigKey {
             "google_service_account_key" | "service_account_key" => Ok(Self::ServiceAccountKey),
             "google_bucket" | "google_bucket_name" | "bucket" | "bucket_name" => Ok(Self::Bucket),
             "google_base_url" | "base_url" => Ok(Self::BaseUrl),
+            "google_user_project" | "user_project" => Ok(Self::UserProject),
             "google_application_credentials" | "application_credentials" => {
                 Ok(Self::ApplicationCredentials)
             }
@@ -262,6 +276,7 @@ impl Default for GoogleCloudStorageBuilder {
     fn default() -> Self {
         Self {
             bucket_name: None,
+            user_project: None,
             service_account_path: None,
             service_account_key: None,
             application_credentials_path: None,
@@ -293,6 +308,7 @@ impl GoogleCloudStorageBuilder {
     /// * GOOGLE_SERVICE_ACCOUNT_PATH: (alias) location of service account file
     /// * SERVICE_ACCOUNT: (alias) location of service account file
     /// * GOOGLE_SERVICE_ACCOUNT_KEY: JSON serialized service account key
+    /// * GOOGLE_USER_PROJECT: billing project ID for Requester Pays
     /// * GOOGLE_BUCKET: bucket name
     /// * GOOGLE_BUCKET_NAME: (alias) bucket name
     ///
@@ -350,6 +366,7 @@ impl GoogleCloudStorageBuilder {
             GoogleConfigKey::ServiceAccount => self.service_account_path = Some(value.into()),
             GoogleConfigKey::ServiceAccountKey => self.service_account_key = Some(value.into()),
             GoogleConfigKey::Bucket => self.bucket_name = Some(value.into()),
+            GoogleConfigKey::UserProject => self = self.with_user_project(value),
             GoogleConfigKey::BaseUrl => self.base_url = Some(value.into()),
             GoogleConfigKey::ApplicationCredentials => {
                 self.application_credentials_path = Some(value.into())
@@ -380,6 +397,7 @@ impl GoogleCloudStorageBuilder {
             GoogleConfigKey::ServiceAccount => self.service_account_path.clone(),
             GoogleConfigKey::ServiceAccountKey => self.service_account_key.clone(),
             GoogleConfigKey::Bucket => self.bucket_name.clone(),
+            GoogleConfigKey::UserProject => self.user_project.clone(),
             GoogleConfigKey::BaseUrl => self.base_url.clone(),
             GoogleConfigKey::ApplicationCredentials => self.application_credentials_path.clone(),
             GoogleConfigKey::BearerToken => self.bearer_token.clone(),
@@ -416,6 +434,18 @@ impl GoogleCloudStorageBuilder {
     /// Set the bucket name (required)
     pub fn with_bucket_name(mut self, bucket_name: impl Into<String>) -> Self {
         self.bucket_name = Some(bucket_name.into());
+        self
+    }
+
+    /// Set the project ID to bill for [Requester Pays] requests.
+    ///
+    /// This sends `x-goog-user-project` on storage requests and includes
+    /// `userProject` in signed URLs. The caller needs the
+    /// `serviceusage.services.use` permission on the billing project.
+    ///
+    /// [Requester Pays]: https://cloud.google.com/storage/docs/requester-pays
+    pub fn with_user_project(mut self, user_project: impl Into<String>) -> Self {
+        self.user_project = Some(user_project.into());
         self
     }
 
@@ -581,6 +611,11 @@ impl GoogleCloudStorageBuilder {
         }
 
         let bucket_name = self.bucket_name.ok_or(Error::MissingBucketName {})?;
+        if let Some(project) = &self.user_project
+            && (project.is_empty() || !project.bytes().all(|b| b.is_ascii_graphic()))
+        {
+            return Err(Error::InvalidUserProject.into());
+        }
         let http = http_connector(self.http_connector)?;
 
         // First try to initialize from the service account information.
@@ -700,6 +735,7 @@ impl GoogleCloudStorageBuilder {
 
         let config = GoogleCloudStorageConfig {
             base_url: gcs_base_url,
+            user_project: self.user_project,
             credentials,
             signing_credentials,
             bucket_name,
@@ -920,6 +956,34 @@ mod tests {
                 .unwrap(),
             google_bearer_token
         );
+    }
+
+    #[test]
+    fn gcs_test_user_project() {
+        let key = GoogleConfigKey::UserProject;
+        assert_eq!(key.as_ref(), "google_user_project");
+        let builder = GoogleCloudStorageBuilder::new().with_bucket_name("bucket");
+        assert_eq!(builder.get_config_value(&key), None);
+        for alias in ["google_user_project", "user_project", "GOOGLE_USER_PROJECT"] {
+            let parsed = alias.to_ascii_lowercase().parse().unwrap();
+            let url = Url::parse("gs://bucket/object").unwrap();
+            let err = crate::parse_url_opts(&url, [(alias, "")]).unwrap_err();
+            assert!(err.to_string().contains("user_project"), "{err}");
+            assert_eq!(key, parsed);
+            let configured = builder.clone().with_config(parsed, "my-billing-project");
+            assert_eq!(
+                configured.get_config_value(&key).as_deref(),
+                Some("my-billing-project")
+            );
+        }
+        for invalid in ["", " ", "a b", "a\tb", "a\rb", "a\nb", "a\0b"] {
+            let err = builder
+                .clone()
+                .with_user_project(invalid)
+                .build()
+                .unwrap_err();
+            assert!(err.to_string().contains("user_project"), "{err}");
+        }
     }
 
     #[test]
