@@ -20,7 +20,7 @@ use std::fs::{File, Metadata, OpenOptions, metadata, symlink_metadata};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 #[cfg(target_family = "unix")]
-use std::os::unix::fs::FileExt;
+use std::os::fd::AsRawFd;
 #[cfg(target_family = "windows")]
 use std::os::windows::fs::FileExt;
 use std::sync::Arc;
@@ -1249,20 +1249,50 @@ pub(crate) fn read_range(
 ) -> Result<Bytes> {
     let requested = range.end - range.start;
 
+    #[cfg(target_family = "unix")]
+    let buf = {
+        #[cfg(not(any(
+            all(target_os = "linux", not(target_env = "musl")),
+            target_os = "android",
+            target_os = "hurd",
+        )))]
+        use nix::libc::{off_t as Offset, pread};
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "musl")),
+            target_os = "android",
+            target_os = "hurd",
+        ))]
+        use nix::libc::{off64_t as Offset, pread64 as pread};
+
+        // SAFETY: `file` remains open, `dst` is writable for `len` bytes, and
+        // `pread` initializes exactly the prefix reported on success.
+        unsafe {
+            read_into_uninit_with(requested, range.start, |dst, len, offset| {
+                let offset = Offset::try_from(offset)
+                    .map_err(|_| io::Error::from_raw_os_error(nix::libc::EINVAL))?;
+                let r = pread(file.as_raw_fd(), dst, len, offset);
+                usize::try_from(r).map_err(|_| io::Error::last_os_error())
+            })
+        }
+        .map_err(|source| Error::UnableToReadBytes {
+            source,
+            path: path.into(),
+        })?
+    };
+    #[cfg(target_family = "unix")]
+    let offset = range.start + buf.len() as u64;
+
+    #[cfg(not(target_family = "unix"))]
     let mut buf = Vec::with_capacity(requested as usize);
 
-    #[cfg(any(target_family = "unix", target_family = "windows"))]
-    {
+    #[cfg(target_family = "windows")]
+    let offset = {
         buf.resize(requested as usize, 0_u8);
 
         let mut buf_slice = &mut buf[..];
         let mut offset = range.start;
 
         while !buf_slice.is_empty() {
-            #[cfg(target_family = "unix")]
-            let read_result = file.read_at(buf_slice, offset);
-
-            #[cfg(target_family = "windows")]
             let read_result = file.seek_read(buf_slice, offset);
 
             match read_result {
@@ -1284,9 +1314,13 @@ pub(crate) fn read_range(
                 }
             }
         }
+        offset
+    };
 
+    #[cfg(any(target_family = "unix", target_family = "windows"))]
+    {
         // If we reached EOF before filling the buffer
-        if !buf_slice.is_empty() {
+        if offset != range.end {
             let metadata = open_metadata(file, path)?;
             let file_len = metadata.len();
 
@@ -1357,6 +1391,39 @@ pub(crate) fn read_range(
     }
 
     Ok(buf.into())
+}
+
+#[cfg(target_family = "unix")]
+/// # Safety
+/// For a successful count within the supplied length, `read` must have
+/// initialized that many bytes at the supplied pointer.
+unsafe fn read_into_uninit_with(
+    requested: u64,
+    mut offset: u64,
+    mut read: impl FnMut(*mut nix::libc::c_void, usize, u64) -> io::Result<usize>,
+) -> io::Result<Vec<u8>> {
+    // Some platforms (including macOS) reject larger reads.
+    const MAX_PREAD_LEN: usize = i32::MAX as usize;
+    let requested = usize::try_from(requested)
+        .ok()
+        .filter(|&len| len <= isize::MAX as usize)
+        .ok_or_else(|| io::Error::from_raw_os_error(nix::libc::EINVAL))?;
+    let mut buf = Vec::with_capacity(requested);
+    while buf.len() < requested {
+        let to_read = (requested - buf.len()).min(MAX_PREAD_LEN);
+        let dst = buf.spare_capacity_mut().as_mut_ptr().cast();
+        let n = match read(dst, to_read, offset) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        assert!(n <= to_read, "pread returned more bytes than requested");
+        // SAFETY: `read` initialized `n` bytes within `to_read <= spare_capacity_mut().len()`.
+        unsafe { buf.set_len(buf.len() + n) };
+        offset += n as u64;
+    }
+    Ok(buf)
 }
 
 fn open_file(path: &std::path::Path) -> Result<File, Error> {
@@ -1763,6 +1830,110 @@ mod tests {
 
         let read_data = integration.get_range(&location, 0..100).await.unwrap();
         assert_eq!(&*read_data, data);
+    }
+
+    #[cfg(target_family = "unix")]
+    #[test]
+    fn read_range_preserves_cursor() {
+        let mut tmp = NamedTempFile::new().unwrap();
+        let data: Vec<_> = (0..(1 << 20) + 13).map(|i| (i % 251) as u8).collect();
+        tmp.write_all(&data).unwrap();
+        let (path, file) = (tmp.path().to_owned(), tmp.as_file_mut());
+        file.seek(SeekFrom::Start(7)).unwrap();
+        for len in [0, 1, 37, 16 << 10, 64 << 10, 256 << 10, 1 << 20] {
+            let bytes = read_range(file, &path, 13..13 + len).unwrap();
+            assert_eq!(bytes, &data[13..13 + len as usize]);
+            assert_eq!(file.stream_position().unwrap(), 7);
+        }
+        for start in [0, data.len() as u64 + 1, u64::MAX] {
+            assert!(read_range(file, &path, start..start).unwrap().is_empty());
+            assert_eq!(file.stream_position().unwrap(), 7);
+        }
+    }
+
+    #[cfg(target_family = "unix")]
+    #[test]
+    fn read_range_errors() {
+        let mut tmp = NamedTempFile::new().unwrap();
+        tmp.write_all(b"abcdef").unwrap();
+        let (path, file) = (tmp.path().to_owned(), tmp.as_file_mut());
+        let local_err =
+            |f: &mut File, p: &std::path::Path, r| match read_range(f, p, r).unwrap_err() {
+                crate::Error::Generic { source, .. } => *source.downcast::<Error>().unwrap(),
+                other => panic!("expected local file error, got {other:?}"),
+            };
+        for start in [6, 7] {
+            let e = local_err(file, &path, start..start + 1);
+            assert!(matches!(e, Error::InvalidRange {
+                source: InvalidGetRange::StartTooLarge { requested, length: 6 }
+            } if requested == start));
+        }
+        assert!(matches!(local_err(file, &path, 2..9), Error::OutOfRange {
+            path: p, expected: 4, actual: 4
+        } if p == path));
+        for range in [u64::MAX - 1..u64::MAX, 0..u64::MAX] {
+            let e = local_err(file, &path, range);
+            assert!(matches!(e, Error::UnableToReadBytes { source, path: p }
+                if p == path && source.raw_os_error() == Some(nix::libc::EINVAL)));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let dir = TempDir::new().unwrap();
+            let mut dir_file = File::open(dir.path()).unwrap();
+            let e = local_err(&mut dir_file, dir.path(), 0..1);
+            assert!(matches!(e, Error::UnableToReadBytes { source, .. }
+                if source.raw_os_error() == Some(nix::libc::EISDIR)));
+        }
+    }
+
+    #[cfg(target_family = "unix")]
+    #[test]
+    fn read_into_uninit_with_edges() {
+        let nope = |_, _, _| panic!("unexpected read");
+        // SAFETY: Callbacks only return Ok(n) after initializing n bytes at dst.
+        unsafe {
+            assert!(read_into_uninit_with(0, u64::MAX, nope).unwrap().is_empty());
+            let err = read_into_uninit_with(u64::MAX, 0, nope).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(nix::libc::EINVAL));
+
+            let mut steps = [(9, 2), (11, -1), (11, 1), (12, 0)].into_iter();
+            let bytes = read_into_uninit_with(5, 9, |dst, len, offset| {
+                let (expected, n) = steps.next().unwrap();
+                assert_eq!((offset, len), (expected, (14 - expected) as usize));
+                if n < 0 {
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                dst.cast::<u8>().write_bytes(offset as u8, n as usize);
+                Ok(n as usize)
+            })
+            .unwrap();
+            assert_eq!(bytes, [9, 9, 11]);
+            assert!(steps.next().is_none());
+
+            let mut partial = true;
+            let err = read_into_uninit_with(5, 0, |dst, _, _| {
+                if std::mem::take(&mut partial) {
+                    dst.cast::<u8>().write_bytes(0xAB, 2);
+                    return Ok(2);
+                }
+                Err(io::Error::other("io"))
+            })
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Other);
+        }
+    }
+
+    #[cfg(target_family = "unix")]
+    #[test]
+    #[should_panic(expected = "pread returned more bytes than requested")]
+    fn read_range_rejects_oversized_read() {
+        // SAFETY: No in-bounds count is returned; initialize all spare bytes anyway.
+        let _ = unsafe {
+            read_into_uninit_with(1, 0, |dst, len, _| {
+                dst.cast::<u8>().write_bytes(0, len);
+                Ok(len + 1)
+            })
+        };
     }
 
     #[tokio::test]
