@@ -1262,7 +1262,7 @@ mod tests {
         assert_eq!(deleted, vec![Path::from("a"), Path::from("b/c")]);
 
         let mut requests = requests.lock().clone();
-        requests.sort();
+        requests.sort_by(|a, b| (a.0.as_str(), &a.1).cmp(&(b.0.as_str(), &b.1)));
         assert_eq!(
             requests,
             vec![

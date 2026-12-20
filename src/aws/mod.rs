@@ -747,7 +747,7 @@ impl PaginatedListStore for AmazonS3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "md-5")]
+    #[cfg(feature = "reqwest")]
     use crate::ClientOptions;
     use crate::ObjectStoreExt;
     #[cfg(feature = "reqwest")]

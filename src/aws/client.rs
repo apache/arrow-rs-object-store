@@ -1081,7 +1081,7 @@ mod tests {
     use super::*;
     use crate::GetOptions;
     use crate::ObjectStore;
-    #[cfg(feature = "reqwest")]
+    #[cfg(all(feature = "md-5", feature = "reqwest"))]
     use crate::ObjectStoreExt;
     use crate::aws::{AmazonS3, AmazonS3Builder};
     use crate::client::HttpClient;
@@ -1093,7 +1093,7 @@ mod tests {
     use http::header::{AUTHORIZATION, CONTENT_LENGTH};
     use hyper::Request;
     use hyper::body::Incoming;
-    #[cfg(feature = "reqwest")]
+    #[cfg(all(feature = "md-5", feature = "reqwest"))]
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[cfg(feature = "reqwest")]
@@ -1534,7 +1534,8 @@ mod tests {
         mock.shutdown().await;
     }
 
-    #[cfg(feature = "reqwest")]
+    // Exercises bulk delete, which requires MD5
+    #[cfg(all(feature = "md-5", feature = "reqwest"))]
     #[tokio::test]
     async fn test_s3_200_xml_error_handling() {
         let mock = MockServer::new().await;

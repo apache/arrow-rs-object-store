@@ -294,7 +294,9 @@ jobs:
         run: env -u TEST_INTEGRATION cargo test --lib --tests --no-default-features --features fs,aws-base,azure-base,gcp-base,http-base,reqwest,reqwest/native-tls,ring
 
       - name: Run S3 unit tests without MD5
-        run: env -u TEST_INTEGRATION cargo test --lib --no-default-features --features fs,aws-core,reqwest,reqwest/native-tls,ring aws::
+        # Block scalar, as a plain YAML scalar cannot end with `:`
+        run: |
+          env -u TEST_INTEGRATION cargo test --lib --no-default-features --features fs,aws-core,reqwest,reqwest/native-tls,ring aws::
 
       - name: GCS Output
         if: ${{ !cancelled() }}
@@ -363,3 +365,46 @@ jobs:
           submodules: true
       - name: Run LocalFileSystem tests
         run: cargo test local::tests
+
+  audit:
+    name: audit
+    uses: ./.github/workflows/audit.yml
+
+  rust:
+    name: rust
+    uses: ./.github/workflows/rust.yml
+
+  dev:
+    name: dev
+    uses: ./.github/workflows/dev.yml
+
+  typos:
+    name: Typos
+    uses: ./.github/workflows/typos.yml
+
+  required-checks:
+    # The single check required by branch protection in .asf.yaml
+    name: Required Checks
+    if: always()
+    permissions: {}
+    needs:
+      - audit
+      - clippy
+      - docs
+      - linux-test
+      - wasm32-build
+      - windows
+      - rust
+      - dev
+      - typos
+    runs-on: ubuntu-latest
+    steps:
+      - name: Summarize job results
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: echo "$NEEDS"
+      - name: Fail if any job did not succeed
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
+        run: |
+          echo "::error::One or more CI jobs did not succeed. See the results above."
+          exit 1
