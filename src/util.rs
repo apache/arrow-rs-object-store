@@ -302,7 +302,7 @@ pub(crate) const STRICT_ENCODE_SET: percent_encoding::AsciiSet = percent_encodin
     .remove(b'~');
 
 /// [`STRICT_ENCODE_SET`] preserving `/` path segment delimiters.
-#[cfg(any(feature = "aws-base", feature = "gcp-base"))]
+#[cfg(any(feature = "aws-core", feature = "gcp-base"))]
 pub(crate) const STRICT_PATH_ENCODE_SET: percent_encoding::AsciiSet =
     STRICT_ENCODE_SET.remove(b'/');
 

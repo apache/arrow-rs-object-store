@@ -19,8 +19,8 @@
 # https://cwiki.apache.org/confluence/pages/viewpage.action?pageId=127405038
 
 notifications:
-  commits:      commits@arrow.apache.org
-  issues:       github@arrow.apache.org
+  commits: commits@arrow.apache.org
+  issues: github@arrow.apache.org
   pullrequests: github@arrow.apache.org
   discussions: github@arrow.apache.org
   jira_options: link label worklog
@@ -41,5 +41,6 @@ github:
       required_status_checks:
         # require branches to be up-to-date before merging
         strict: true
-        # don't require any jobs to pass
-        contexts: []
+        # The `Required Checks` job in .github/workflows/ci.yml
+        contexts:
+          - "Required Checks"
