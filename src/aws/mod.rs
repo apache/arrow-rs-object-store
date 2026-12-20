@@ -351,7 +351,7 @@ impl ObjectStore for AmazonS3 {
     ) -> BoxStream<'static, Result<Path>> {
         let client = Arc::clone(&self.client);
 
-        if MD5_AVAILABLE && !client.config.disable_bulk_delete {
+        if !client.config.disable_bulk_delete && (MD5_AVAILABLE || client.config.is_s3_express()) {
             return locations
                 .try_chunks(1_000)
                 .map(move |locations| {
@@ -372,7 +372,7 @@ impl ObjectStore for AmazonS3 {
         }
 
         // Some S3-compatible providers do not implement `DeleteObjects`.
-        // Without MD5, S3's bulk delete protocol cannot be used either.
+        // General purpose buckets also require MD5 for bulk delete.
         // Fall back to parallel single-object DELETE requests in both cases.
         locations
             .map(move |location| {
@@ -747,7 +747,7 @@ impl PaginatedListStore for AmazonS3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "md-5")]
+    #[cfg(feature = "reqwest")]
     use crate::ClientOptions;
     use crate::ObjectStoreExt;
     #[cfg(feature = "reqwest")]

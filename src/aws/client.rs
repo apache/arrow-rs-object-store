@@ -589,11 +589,12 @@ impl S3Client {
 
         builder = builder.header(SHA256_CHECKSUM, BASE64_STANDARD.encode(digest));
 
-        // S3 *requires* DeleteObjects to include a Content-MD5 header:
+        // Directory buckets accept the SHA-256 checksum above. General purpose
+        // buckets and some S3-compatible stores require Content-MD5.
         // https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
-        // >   "The Content-MD5 request header is required for all Multi-Object Delete requests"
-        // Some platforms, like MinIO, enforce this requirement and fail requests without the header.
-        builder = builder.header("Content-MD5", md5_base64(&body)?);
+        if !self.config.is_s3_express() {
+            builder = builder.header("Content-MD5", md5_base64(&body)?);
+        }
 
         let response = builder
             .header(CONTENT_TYPE, "application/xml")
@@ -1222,24 +1223,51 @@ mod tests {
         mock.shutdown().await;
     }
 
-    #[cfg(all(feature = "reqwest", feature = "md-5"))]
+    #[cfg(feature = "reqwest")]
     #[tokio::test]
-    async fn test_default_headers_signed_bulk_delete() {
-        let mock = MockServer::new().await;
-        mock.push_fn(|req| {
+    async fn test_bulk_delete_checksums_and_signed_headers() {
+        for express in [true, false] {
+            if !express && !cfg!(feature = "md-5") {
+                continue;
+            }
+
+            let mock = MockServer::new().await;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            mock.push_fn(move |req| {
+                tx.send(req).unwrap();
+                Response::new("<DeleteResult><Deleted><Key>foo</Key></Deleted><Deleted><Key>bar</Key></Deleted></DeleteResult>".to_string())
+            });
+
+            let mut config = default_headers_config(&mock);
+            if express {
+                config.session_provider = Some(Arc::clone(&config.credentials));
+            }
+            let store = AmazonS3 {
+                client: Arc::new(S3Client::new(
+                    config,
+                    HttpClient::new(reqwest::Client::new()),
+                )),
+            };
+            let keys = [Path::from("foo"), Path::from("bar")];
+            let locations = futures_util::stream::iter(keys.clone().map(Ok)).boxed();
+            let deleted: Vec<_> = store.delete_stream(locations).try_collect().await.unwrap();
+            assert_eq!(deleted, keys);
+
+            let req = rx.await.unwrap();
+            assert_eq!(req.method(), Method::POST);
+            assert_eq!(req.uri().query(), Some("delete"));
             assert_default_headers_signed(&req);
-            Response::builder()
-                .status(200)
-                .body("<DeleteResult><Deleted><Key>test</Key></Deleted></DeleteResult>".to_string())
-                .unwrap()
-        });
-
-        let config = default_headers_config(&mock);
-        let client = S3Client::new(config, HttpClient::new(reqwest::Client::new()));
-        let result = client.bulk_delete_request(vec![Path::from("test")]).await;
-
-        assert!(result.is_ok());
-        mock.shutdown().await;
+            assert_eq!(
+                req.headers()[SHA256_CHECKSUM],
+                "OG0i+CvE92yL1TyYL135hacnGwtRshJdvSEv5DWusLk="
+            );
+            if express {
+                assert!(!req.headers().contains_key("content-md5"));
+            } else {
+                assert_eq!(req.headers()["content-md5"], "aHYFoIfMXGs/AMk9XCKsYw==");
+            }
+            mock.shutdown().await;
+        }
     }
 
     /// `(method, path, query)` captured for assertion outside the mock closure.
@@ -1548,7 +1576,9 @@ mod tests {
         };
         let store = AmazonS3Builder::new()
             .with_endpoint(mock.url())
-            .with_bucket_name("test-bucket")
+            // Exercise DeleteObjects even when built without MD5.
+            .with_bucket_name("test-bucket--use1-az1--x-s3")
+            .with_s3_express(true)
             .with_region("us-east-1")
             .with_allow_http(true)
             .with_skip_signature(true)
