@@ -1908,4 +1908,90 @@ mod tests {
         shutdown_tx.send(()).ok();
         thread_handle.join().expect("runtime thread panicked");
     }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn put_create_does_not_retry_on_incomplete_message() {
+        use http_body_util::BodyExt;
+
+        let mock = MockServer::new().await;
+        let push_eof = || {
+            mock.push_async_fn(|req| async move {
+                // Drain the request body before dropping the connection so the peer sees a clean
+                // FIN (hyper IncompleteMessage) rather than a TCP RST from unread socket bytes.
+                let _ = req.into_body().collect().await;
+                panic!("simulate EOF after commit before response");
+            });
+        };
+
+        let store = AmazonS3Builder::new()
+            .with_endpoint(mock.url())
+            .with_bucket_name("test-bucket")
+            .with_region("us-east-1")
+            .with_skip_signature(true)
+            .with_allow_http(true)
+            .with_conditional_put(S3ConditionalPut::ETagMatch)
+            .with_retry(crate::RetryConfig {
+                backoff: crate::BackoffConfig {
+                    init_backoff: Duration::from_millis(10),
+                    max_backoff: Duration::from_millis(50),
+                    base: 2.0,
+                },
+                max_retries: 2,
+                retry_timeout: Duration::from_secs(5),
+            })
+            .build()
+            .unwrap();
+
+        // Idempotent PutMode::Overwrite retries on IncompleteMessage EOF and succeeds.
+        push_eof();
+        mock.push_async_fn(|req| async move {
+            let _ = req.into_body().collect().await;
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(ETAG, "\"abc\"")
+                .body(String::new())
+                .unwrap()
+        });
+        let res = store
+            .put_opts(
+                &Path::from("overwrite.json"),
+                PutPayload::from_static(b"hello"),
+                PutOptions::from(PutMode::Overwrite),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.e_tag.as_deref(), Some("\"abc\""));
+
+        // Non-idempotent PutMode::Create must not retry on IncompleteMessage EOF.
+        push_eof();
+        mock.push(
+            Response::builder()
+                .status(StatusCode::PRECONDITION_FAILED)
+                .body(String::new())
+                .unwrap(),
+        );
+        let err = store
+            .put_opts(
+                &Path::from("commit.json"),
+                PutPayload::from_static(b"hello"),
+                PutOptions::from(PutMode::Create),
+            )
+            .await
+            .unwrap_err();
+        mock.shutdown().await;
+
+        assert!(
+            matches!(err, crate::Error::Generic { .. }),
+            "expected Error::Generic, got {err:?}"
+        );
+        let is_incomplete_message =
+            std::iter::successors(Some(&err as &dyn std::error::Error), |e| e.source())
+                .filter_map(|e| e.downcast_ref::<hyper::Error>())
+                .any(hyper::Error::is_incomplete_message);
+        assert!(
+            is_incomplete_message,
+            "hyper IncompleteMessage not found in source chain: {err}"
+        );
+    }
 }
