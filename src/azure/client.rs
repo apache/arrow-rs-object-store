@@ -195,11 +195,20 @@ pub(crate) struct AzureConfig {
     pub is_emulator: bool,
     pub skip_signature: bool,
     pub disable_tagging: bool,
+    pub sas_clock_skew: Duration,
     pub client_options: ClientOptions,
     pub encryption_headers: AzureEncryptionHeaders,
 }
 
 impl AzureConfig {
+    fn sas_window(&self, now: DateTime<Utc>, lifetime: Duration) -> (DateTime<Utc>, DateTime<Utc>) {
+        let skew = self
+            .sas_clock_skew
+            .min(Duration::from_secs(15 * 60))
+            .min(Duration::from_secs(7 * 24 * 60 * 60).saturating_sub(lifetime));
+        (now - skew, now + lifetime)
+    }
+
     pub(crate) fn path_url(&self, path: &Path) -> Url {
         let mut url = self.service.clone();
         {
@@ -820,8 +829,9 @@ impl AzureClient {
         if self.config.encryption_headers.is_enabled() {
             match credential.as_deref() {
                 Some(AzureCredential::AccessKey(key)) => {
-                    let signed_start = Utc::now();
-                    let signed_expiry = signed_start + COPY_SOURCE_SAS_EXPIRES_IN;
+                    let (signed_start, signed_expiry) = self
+                        .config
+                        .sas_window(Utc::now(), COPY_SOURCE_SAS_EXPIRES_IN);
                     AzureSigner::new(
                         key.clone(),
                         self.config.account.clone(),
@@ -929,8 +939,7 @@ impl AzureClient {
     /// Since delegation keys are acquired ad-hoc, the signer allows for signing multiple urls with the same key.
     pub(crate) async fn signer(&self, expires_in: Duration) -> Result<AzureSigner> {
         let credential = self.get_credential().await?;
-        let signed_start = chrono::Utc::now();
-        let signed_expiry = signed_start + expires_in;
+        let (signed_start, signed_expiry) = self.config.sas_window(Utc::now(), expires_in);
         match credential.as_deref() {
             Some(AzureCredential::BearerToken(_)) => {
                 let key = self
@@ -974,7 +983,7 @@ impl AzureClient {
     ) -> Result<UserDelegationKey> {
         if expires_in <= DELEGATION_KEY_MIN_TTL {
             self.delegation_key_cache
-                .get_or_insert_with(|| self.get_delegation_key(DELEGATION_KEY_VALIDITY))
+                .get_or_insert_with(|| self.get_delegation_key(sas_start, DELEGATION_KEY_VALIDITY))
                 .await
         } else {
             self.get_delegation_key_inner(&sas_start, &sas_expiry).await
@@ -985,10 +994,11 @@ impl AzureClient {
     /// [`TemporaryToken`] so [`TokenCache`] can expire it.
     async fn get_delegation_key(
         &self,
+        start: DateTime<Utc>,
         validity: Duration,
     ) -> Result<TemporaryToken<UserDelegationKey>> {
-        let start = chrono::Utc::now();
-        let requested_expiry = start + validity;
+        // Use the SAS start for the initial key, even across a second boundary.
+        let requested_expiry = Utc::now() + validity;
         let key = self
             .get_delegation_key_inner(&start, &requested_expiry)
             .await?;
@@ -1618,11 +1628,62 @@ mod tests {
             is_emulator: false,
             skip_signature: false,
             disable_tagging: false,
+            sas_clock_skew: Duration::ZERO,
             client_options: Default::default(),
             encryption_headers: Default::default(),
         };
 
         AzureClient::new(config, HttpClient::new(Client::new()))
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[test]
+    fn sas_clock_skew_preserves_expiry_and_respects_key_limit() {
+        let mut client = test_client("https://example.com");
+        let now = DateTime::parse_from_rfc3339("2026-12-21T16:47:03.001Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let ttl = Duration::from_secs(3600);
+        let skew = Duration::from_secs(60);
+        let limit = Duration::from_secs(7 * 24 * 60 * 60);
+        assert_eq!(client.config.sas_window(now, ttl), (now, now + ttl));
+        client.config.sas_clock_skew = skew;
+        assert_eq!(client.config.sas_window(now, ttl), (now - skew, now + ttl));
+        assert_eq!(client.config.sas_window(now, limit), (now, now + limit));
+        let almost = limit - Duration::from_secs(1);
+        let (start, end) = client.config.sas_window(now, almost);
+        assert_eq!(end, now + almost);
+        assert_eq!(start + limit, end);
+        client.config.sas_clock_skew = Duration::MAX;
+        assert_eq!(
+            client.config.sas_window(now, ttl).0,
+            now - Duration::from_secs(900)
+        );
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn delegation_key_includes_backdated_sas_start() {
+        use http_body_util::BodyExt;
+
+        let server = crate::client::mock_server::MockServer::new().await;
+        let mut client = test_client(server.url());
+        client.config.sas_clock_skew = Duration::from_secs(60);
+        let now = Utc::now();
+        for ttl in [Duration::from_secs(60), Duration::from_secs(3 * 3600)] {
+            let (start, end) = client.config.sas_window(now, ttl);
+            let expected = start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            server.push_async_fn(move |req| async move {
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                assert!(
+                    std::str::from_utf8(&body)
+                        .unwrap()
+                        .contains(&format!("<Start>{expected}</Start>"))
+                );
+                http::Response::new(delegation_key_response(end))
+            });
+            client.user_delegation_key(start, end, ttl).await.unwrap();
+        }
     }
 
     fn delegation_key_response(expiry: DateTime<Utc>) -> String {
@@ -1729,6 +1790,7 @@ mod tests {
             is_emulator: false,
             skip_signature: false,
             disable_tagging: false,
+            sas_clock_skew: Duration::ZERO,
             client_options: Default::default(),
             encryption_headers: AzureEncryptionHeaders::try_new(
                 None,
