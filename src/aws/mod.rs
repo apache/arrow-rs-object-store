@@ -17,8 +17,8 @@
 
 //! An object store implementation for S3
 //!
-//! See the [Feature Flags](crate#feature-flags) section for the difference
-//! between the `aws` and `aws-base` features.
+//! See [Feature Flags](crate#feature-flags) for the `aws`, `aws-base`, and
+//! `aws-core` features.
 //!
 //! ## Multipart uploads
 //!
@@ -55,6 +55,7 @@ use http::{Method, StatusCode};
 use std::{sync::Arc, time::Duration};
 use url::Url;
 
+use crate::aws::checksum::MD5_AVAILABLE;
 use crate::aws::client::{PutPartPayload, RequestError, S3Client};
 use crate::client::CredentialProvider;
 use crate::client::get::GetClientExt;
@@ -62,7 +63,7 @@ use crate::client::list::{ListClient, ListClientExt};
 use crate::multipart::{MultipartStore, PartId};
 use crate::retry::{MultipartRetry, RetryPolicy};
 use crate::signer::{SignedUrlOptions, Signer};
-use crate::util::{STRICT_ENCODE_SET, validate_signed_url_extras};
+use crate::util::{STRICT_ENCODE_SET, STRICT_PATH_ENCODE_SET, validate_signed_url_extras};
 use crate::{
     CompleteMultipartOptions, CopyMode, CopyOptions, Error, GetOptions, GetResult, ListResult,
     MultipartId, MultipartUpload, ObjectMeta, ObjectStore, Path, PutMode, PutMultipartOptions,
@@ -87,9 +88,6 @@ pub use precondition::{S3ConditionalPut, S3CopyIfNotExists};
 
 #[cfg(all(feature = "reqwest", not(target_arch = "wasm32")))]
 pub use resolve::resolve_bucket_region;
-
-/// This struct is used to maintain the URI path encoding
-const STRICT_PATH_ENCODE_SET: percent_encoding::AsciiSet = STRICT_ENCODE_SET.remove(b'/');
 
 const STORE: &str = "S3";
 
@@ -274,7 +272,20 @@ impl ObjectStore for AmazonS3 {
                 implementer: self.to_string(),
             }),
             (PutMode::Create, S3ConditionalPut::ETagMatch) => {
-                let result = request.header(&IF_NONE_MATCH, "*").do_put().await;
+                let result = request
+                    .header(&IF_NONE_MATCH, "*")
+                    // Real S3 can report 409 Conflict when a concurrent delete
+                    // of the key completes before this write does. Nothing was
+                    // written in that case, so the request is safe to retry.
+                    //
+                    // From the `If-None-Match` documentation of PutObject:
+                    // "If a conflicting operation occurs during the upload S3
+                    // returns a 409 ConditionalRequestConflict response. On a
+                    // 409 failure you should retry the upload."
+                    // https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html
+                    .retry_on_conflict(true)
+                    .do_put()
+                    .await;
                 map_create_error(location.to_string(), result)
             }
             (PutMode::Update(v), put) => {
@@ -348,40 +359,39 @@ impl ObjectStore for AmazonS3 {
     ) -> BoxStream<'static, Result<Path>> {
         let client = Arc::clone(&self.client);
 
-        // Some S3-compatible providers do not implement
-        // the bulk `DeleteObjects` API (`POST /?delete`). When bulk delete is
-        // disabled, fall back to parallel single-object `DELETE /key` requests,
-        // which are part of the core S3 API supported by every provider.
-        if client.config.disable_bulk_delete {
+        if MD5_AVAILABLE && !client.config.disable_bulk_delete {
             return locations
-                .map(move |location| {
+                .try_chunks(1_000)
+                .map(move |locations| {
                     let client = Arc::clone(&client);
                     async move {
-                        let location = location?;
-                        client.delete_request(&location).await?;
-                        Ok(location)
+                        // Early return the error. We ignore the paths that have already been
+                        // collected into the chunk.
+                        let locations = locations.map_err(|e| e.1)?;
+                        client
+                            .bulk_delete_request(locations)
+                            .await
+                            .map(futures_util::stream::iter)
                     }
                 })
                 .buffered(20)
+                .try_flatten()
                 .boxed();
         }
 
+        // Some S3-compatible providers do not implement `DeleteObjects`.
+        // Without MD5, S3's bulk delete protocol cannot be used either.
+        // Fall back to parallel single-object DELETE requests in both cases.
         locations
-            .try_chunks(1_000)
-            .map(move |locations| {
+            .map(move |location| {
                 let client = Arc::clone(&client);
                 async move {
-                    // Early return the error. We ignore the paths that have already been
-                    // collected into the chunk.
-                    let locations = locations.map_err(|e| e.1)?;
-                    client
-                        .bulk_delete_request(locations)
-                        .await
-                        .map(futures_util::stream::iter)
+                    let location = location?;
+                    client.delete_request(&location).await?;
+                    Ok(location)
                 }
             })
             .buffered(20)
-            .try_flatten()
             .boxed()
     }
 
@@ -488,6 +498,9 @@ impl ObjectStore for AmazonS3 {
 /// Maps conditional PUT failures to `AlreadyExists`.
 fn map_create_error(path: String, result: Result<PutResult>) -> Result<PutResult> {
     match result {
+        // Technically If-None-Match should return NotModified but some stores,
+        // such as R2, instead return PreconditionFailed
+        // https://developers.cloudflare.com/r2/api/s3/extensions/#conditional-operations-in-putobject
         Err(e @ Error::NotModified { .. } | e @ Error::Precondition { .. }) => {
             Err(Error::AlreadyExists {
                 path,
@@ -743,6 +756,7 @@ impl MultipartStore for AmazonS3 {
         self.client
             .request(Method::DELETE, path)
             .query(&[("uploadId", id)])
+            .idempotent(true)
             .send()
             .await?;
         Ok(())
@@ -776,8 +790,11 @@ mod tests {
     };
     use crate::integration::*;
     use crate::tests::*;
+    #[cfg(feature = "reqwest")]
     use crate::{ClientOptions, UpdateVersion};
+    #[cfg(feature = "md-5")]
     use base64::Engine;
+    #[cfg(feature = "md-5")]
     use base64::prelude::BASE64_STANDARD;
     use http::HeaderMap;
     use http::HeaderValue;
@@ -842,6 +859,44 @@ mod tests {
         async fn retry(&self, _: crate::retry::RetryContext) -> bool {
             self.0.fetch_add(1, Ordering::SeqCst) == 0
         }
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn abort_multipart_is_retried_after_timeout() {
+        let mock = MockServer::new().await;
+        let store = AmazonS3Builder::new()
+            .with_bucket_name("bucket")
+            .with_region("us-east-1")
+            .with_endpoint(mock.url())
+            .with_skip_signature(true)
+            .with_client_options(
+                ClientOptions::new()
+                    .with_allow_http(true)
+                    .with_timeout(Duration::from_millis(100)),
+            )
+            .with_retry(crate::RetryConfig {
+                max_retries: 1,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+
+        mock.push_async_fn(|_| std::future::pending());
+        mock.push_fn(|req| {
+            assert_eq!(req.method(), Method::DELETE);
+            assert_eq!(req.uri().query(), Some("uploadId=upload-1"));
+            Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .body(String::new())
+                .unwrap()
+        });
+
+        store
+            .abort_multipart(&Path::from("file"), &"upload-1".to_string())
+            .await
+            .unwrap();
+        mock.shutdown().await;
     }
 
     #[cfg(feature = "reqwest")]
@@ -2148,6 +2203,7 @@ mod tests {
     }
 
     /// See CONTRIBUTING.md for the MinIO setup for this test.
+    #[cfg(all(feature = "md-5", feature = "reqwest"))]
     #[tokio::test]
     async fn test_s3_ssec_encryption_with_minio() {
         if std::env::var("TEST_S3_SSEC_ENCRYPTION").is_err() {

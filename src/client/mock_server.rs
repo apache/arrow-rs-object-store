@@ -133,3 +133,47 @@ impl MockServer {
         self.handle.await.unwrap()
     }
 }
+
+/// Asserts that failed list requests are mapped to the corresponding typed
+/// [`crate::Error`] variant.
+///
+/// `store` must be configured to send requests to `mock` without retries.
+pub(crate) async fn assert_list_error_mapping(
+    mock: &MockServer,
+    store: &dyn crate::ObjectStore,
+    store_name: &'static str,
+) {
+    use crate::Error;
+    use crate::path::Path;
+    use futures_util::TryStreamExt;
+    use http::StatusCode;
+
+    let prefix = Path::from("prefix");
+    for (status, req_prefix, expected_path) in [
+        (StatusCode::FORBIDDEN, Some(&prefix), "prefix/"),
+        (StatusCode::NOT_FOUND, None, ""),
+        (StatusCode::UNAUTHORIZED, Some(&prefix), "prefix/"),
+        (StatusCode::INTERNAL_SERVER_ERROR, None, ""),
+    ] {
+        mock.push(
+            Response::builder()
+                .status(status)
+                .body(String::new())
+                .unwrap(),
+        );
+        let err = store
+            .list(req_prefix)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        match (status, &err) {
+            (StatusCode::FORBIDDEN, Error::PermissionDenied { path, .. })
+            | (StatusCode::NOT_FOUND, Error::NotFound { path, .. })
+            | (StatusCode::UNAUTHORIZED, Error::Unauthenticated { path, .. })
+                if path == expected_path => {}
+            (StatusCode::INTERNAL_SERVER_ERROR, Error::Generic { store, .. })
+                if *store == store_name => {}
+            _ => panic!("unexpected error for {status}: {err:?}"),
+        }
+    }
+}
