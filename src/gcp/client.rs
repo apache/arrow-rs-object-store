@@ -58,6 +58,8 @@ const USER_DEFINED_METADATA_HEADER_PREFIX: &str = "x-goog-meta-";
 const STORAGE_CLASS: &str = "x-goog-storage-class";
 const STORED_CONTENT_LENGTH_HEADER: &str = "x-goog-stored-content-length";
 
+const ACL: &str = "x-goog-acl";
+
 static VERSION_MATCH: HeaderName = HeaderName::from_static("x-goog-if-generation-match");
 
 /// The maximum number of calls in a single JSON API batch request
@@ -251,6 +253,7 @@ impl Request<'_> {
                     builder.header(CONTENT_TYPE, v.as_ref())
                 }
                 Attribute::StorageClass => builder.header(STORAGE_CLASS, v.as_ref()),
+                Attribute::Acl => builder.header(ACL, v.as_ref()),
                 Attribute::Metadata(k_suffix) => builder.header(
                     &format!("{USER_DEFINED_METADATA_HEADER_PREFIX}{k_suffix}"),
                     v.as_ref(),

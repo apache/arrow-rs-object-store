@@ -407,6 +407,10 @@ impl PutRequest<'_> {
                     builder.header(&MS_CONTENT_TYPE, v.as_ref())
                 }
                 Attribute::StorageClass => builder.header(ACCESS_TIER_HEADER, v.as_ref()),
+                Attribute::Acl => {
+                    tracing::warn!("Acl attribute not supported on Azure client");
+                    builder
+                }
                 Attribute::Metadata(k_suffix) => builder.header(
                     &format!("{USER_DEFINED_METADATA_HEADER_PREFIX}{k_suffix}"),
                     v.as_ref(),

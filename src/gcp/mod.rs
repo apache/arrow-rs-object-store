@@ -592,6 +592,85 @@ mod test {
 
     #[cfg(feature = "reqwest")]
     #[tokio::test]
+    async fn gcs_acl_headers() {
+        use crate::client::mock_server::MockServer;
+        use crate::{Attribute, Attributes};
+        use http::Response;
+        use std::sync::{Arc, Mutex};
+
+        let mock = MockServer::new().await;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+
+        for response_body in [
+            "",
+            "<InitiateMultipartUploadResult><UploadId>upload-id</UploadId></InitiateMultipartUploadResult>",
+            "",
+        ] {
+            let requests = Arc::clone(&requests);
+            let response_body = response_body.to_string();
+            mock.push_fn(move |req| {
+                requests.lock().unwrap().push((
+                    req.method().clone(),
+                    req.headers()
+                        .get("x-goog-acl")
+                        .map(|value| value.to_str().unwrap().to_string()),
+                ));
+                Response::builder()
+                    .status(200)
+                    .header(http::header::ETAG, "etag")
+                    .body(response_body)
+                    .unwrap()
+            });
+        }
+
+        let store = GoogleCloudStorageBuilder::new()
+            .with_bucket_name("test-bucket")
+            .with_base_url(mock.url())
+            .with_bearer_token("test-token")
+            .build()
+            .unwrap();
+        let path = Path::from("object");
+
+        store
+            .put_opts(
+                &path,
+                "data".into(),
+                PutOptions {
+                    attributes: Attributes::from_iter([(Attribute::Acl, "public-read")]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let multipart = store
+            .put_multipart_opts(
+                &path,
+                PutMultipartOptions {
+                    attributes: Attributes::from_iter([(Attribute::Acl, "private")]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        drop(multipart);
+        store
+            .put_opts(&path, "data".into(), PutOptions::default())
+            .await
+            .unwrap();
+        mock.shutdown().await;
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].0, Method::PUT);
+        assert_eq!(requests[0].1.as_deref(), Some("public-read"));
+        assert_eq!(requests[1].0, Method::POST);
+        assert_eq!(requests[1].1.as_deref(), Some("private"));
+        assert_eq!(requests[2].0, Method::PUT);
+        assert_eq!(requests[2].1, None);
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
     #[ignore]
     async fn gcs_test_sign() {
         maybe_skip_integration!();
