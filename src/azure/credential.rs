@@ -1070,15 +1070,15 @@ impl TokenProvider for FabricTokenOAuthProvider {
         client: &HttpClient,
         retry: &RetryConfig,
     ) -> crate::Result<TemporaryToken<Arc<AzureCredential>>> {
-        if let Some(storage_access_token) = &self.storage_access_token {
-            if let Some(expiry) = self.token_expiry {
-                let exp_in = expiry.saturating_sub(Self::get_current_timestamp());
-                if exp_in > TOKEN_MIN_TTL {
-                    return Ok(TemporaryToken {
-                        token: Arc::new(AzureCredential::BearerToken(storage_access_token.clone())),
-                        expiry: Some(Instant::now() + Duration::from_secs(exp_in)),
-                    });
-                }
+        if let Some(storage_access_token) = &self.storage_access_token
+            && let Some(expiry) = self.token_expiry
+        {
+            let exp_in = expiry.saturating_sub(Self::get_current_timestamp());
+            if exp_in > TOKEN_MIN_TTL {
+                return Ok(TemporaryToken {
+                    token: Arc::new(AzureCredential::BearerToken(storage_access_token.clone())),
+                    expiry: Some(Instant::now() + Duration::from_secs(exp_in)),
+                });
             }
         }
 

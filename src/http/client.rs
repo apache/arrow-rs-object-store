@@ -211,10 +211,9 @@ impl Client {
                 };
             }
 
-            if !has_content_type {
-                if let Some(value) = self.client_options.get_content_type(location) {
-                    builder = builder.header(CONTENT_TYPE, value);
-                }
+            if !has_content_type && let Some(value) = self.client_options.get_content_type(location)
+            {
+                builder = builder.header(CONTENT_TYPE, value);
             }
 
             let resp = builder
@@ -363,6 +362,7 @@ impl GetClient for Client {
     const HEADER_CONFIG: HeaderConfig = HeaderConfig {
         etag_required: false,
         last_modified_required: false,
+        stored_size_header: None,
         version_header: None,
         user_defined_metadata_prefix: None,
     };

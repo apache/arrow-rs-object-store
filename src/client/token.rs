@@ -58,7 +58,7 @@ impl<T> Default for TokenCache<T> {
 
 impl<T: Clone + Send + Sync> TokenCache<T> {
     /// Override the minimum remaining TTL for a cached token to be used
-    #[cfg(any(feature = "aws-base", feature = "azure-base", feature = "gcp-base"))]
+    #[cfg(any(feature = "aws-core", feature = "azure-base", feature = "gcp-base"))]
     pub(crate) fn with_min_ttl(self, min_ttl: Duration) -> Self {
         Self { min_ttl, ..self }
     }
@@ -78,18 +78,18 @@ impl<T: Clone + Send + Sync> TokenCache<T> {
             })
         };
 
-        if let Some(cache) = self.cache.read().await.as_ref() {
-            if is_token_valid(cache) {
-                return Ok(cache.token.token.clone());
-            }
+        if let Some(cache) = self.cache.read().await.as_ref()
+            && is_token_valid(cache)
+        {
+            return Ok(cache.token.token.clone());
         }
 
         let mut guard = self.cache.write().await;
-        if let Some(cache) = guard.as_ref() {
-            if is_token_valid(cache) {
-                // Refresh race
-                return Ok(cache.token.token.clone());
-            }
+        if let Some(cache) = guard.as_ref()
+            && is_token_valid(cache)
+        {
+            // Refresh race
+            return Ok(cache.token.token.clone());
         }
 
         let cached = f().await?;
