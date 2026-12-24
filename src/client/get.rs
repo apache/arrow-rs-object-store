@@ -312,7 +312,12 @@ fn get_range_meta(
     response: &http::response::Parts,
 ) -> Result<(Range<u64>, ObjectMeta), GetResultError> {
     let mut meta = header_meta(location, &response.headers, cfg)?;
-    let range = if let Some(expected) = range {
+    // S3 answers a suffix range on an empty object with 200, as no byte range can describe it
+    let empty_suffix = matches!(range, Some(GetRange::Suffix(_)))
+        && response.status == StatusCode::OK
+        && meta.size == 0;
+
+    let range = if let Some(expected) = range.filter(|_| !empty_suffix) {
         if response.status != StatusCode::PARTIAL_CONTENT {
             return Err(GetResultError::NotPartial);
         }
@@ -506,6 +511,26 @@ mod tests {
         let resp = make_response(6, StatusCode::PARTIAL_CONTENT, Some("bytes 2-3/6"), None);
         let err = get_range_meta(CFG, &path, Some(&GetRange::Suffix(4)), &resp).unwrap_err();
         assert_eq!(err.to_string(), "Requested 2..6, got 2..4");
+    }
+
+    #[test]
+    fn test_get_range_meta_empty_object() {
+        let path = Path::from("test");
+        let suffix = GetRange::Suffix(4);
+
+        let resp = make_response(0, StatusCode::OK, None, None);
+        let (range, meta) = get_range_meta(CFG, &path, Some(&suffix), &resp).unwrap();
+        assert_eq!(meta.size, 0);
+        assert_eq!(range, 0..0);
+
+        for get_range in [GetRange::from(0..4), GetRange::Offset(0)] {
+            let err = get_range_meta(CFG, &path, Some(&get_range), &resp).unwrap_err();
+            assert!(matches!(err, GetResultError::NotPartial), "{err}");
+        }
+
+        let resp = make_response(12, StatusCode::OK, None, None);
+        let err = get_range_meta(CFG, &path, Some(&suffix), &resp).unwrap_err();
+        assert!(matches!(err, GetResultError::NotPartial), "{err}");
     }
 
     #[test]
