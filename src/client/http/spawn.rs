@@ -83,7 +83,8 @@ impl<T: HttpService + Clone> HttpService for SpawnService<T> {
             }
 
             while let Some(x) = body.frame().await {
-                if sender.send(x).is_err() {
+                let body_error = x.is_err();
+                if sender.send(x).is_err() || body_error {
                     return;
                 }
             }
@@ -130,9 +131,17 @@ impl Body for SpawnBody {
 mod tests {
     use super::*;
     use crate::RetryConfig;
-    use crate::client::HttpClient;
     use crate::client::mock_server::MockServer;
     use crate::client::retry::RetryExt;
+    use crate::client::{HttpClient, HttpRequestBody};
+
+    use futures_util::stream;
+    use http_body_util::StreamBody;
+    use std::io;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     async fn test_client(client: HttpClient) {
         let (send, recv) = tokio::sync::oneshot::channel();
@@ -165,5 +174,64 @@ mod tests {
     async fn test_no_spawn() {
         let client = HttpClient::new(reqwest::Client::new());
         test_client(client).await;
+    }
+
+    /// Regression test for a bug we had previously:
+    /// - With `SpawnService`, when we got an error in the middle of the response body.
+    ///   - This can be a `reqwest` timeout error for example.
+    /// - The service would not stop polling after getting the first `Err`.
+    ///   - `reqwest`'s body future always return an `Err` on every poll after a timeout.
+    ///   - So all the errors got collected into the unbounded channel, which lead to an OOM.
+    ///
+    /// This test ensures that we stop polling the body after we encounter an error.
+    #[tokio::test]
+    async fn test_spawn_stops_polling_after_body_error() {
+        #[derive(Debug, Clone)]
+        struct TimeoutService {
+            timeout_polls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl HttpService for TimeoutService {
+            async fn call(&self, _: HttpRequest) -> Result<HttpResponse, HttpError> {
+                let data = Frame::data(Bytes::from_static(b"partial"));
+                let timeout_polls = Arc::clone(&self.timeout_polls);
+
+                // Fake service that returns two errors and then stops.
+                let timeouts = (0..2).map(move |_| {
+                    timeout_polls.fetch_add(1, Ordering::Relaxed);
+                    let error = io::Error::from(io::ErrorKind::TimedOut);
+                    Err(HttpError::new(HttpErrorKind::Timeout, error))
+                });
+
+                // Partial body + timeout errors.
+                let frames = std::iter::once(Ok(data)).chain(timeouts);
+                let body = StreamBody::new(stream::iter(frames));
+                Ok(Response::new(HttpResponseBody::new(body)))
+            }
+        }
+
+        let timeout_polls = Arc::new(AtomicUsize::new(0));
+        let inner = TimeoutService {
+            timeout_polls: Arc::clone(&timeout_polls),
+        };
+        let service = SpawnService::new(inner, Handle::current());
+        let request = HttpRequest::new(HttpRequestBody::empty());
+
+        let mut body = service.call(request).await.unwrap().into_body();
+
+        // Got the partial body
+        let frame = body.frame().await.unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), "partial");
+
+        // Got the timeout
+        let error = body.frame().await.unwrap().unwrap_err();
+        assert_eq!(error.kind(), HttpErrorKind::Timeout);
+
+        // Ensure that only one error was polled.
+        //
+        // Note: this depends on the test running on a `current_thread` (single-threaded) tokio runtime.
+        // - Without that, we could see this `1` but the polling loop continues in the background.
+        assert_eq!(timeout_polls.load(Ordering::Relaxed), 1);
     }
 }
