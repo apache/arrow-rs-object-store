@@ -644,6 +644,12 @@ impl ObjectStore for LocalFileSystem {
                 //
                 // This is necessary because hard_link returns an error if the destination already exists
                 maybe_spawn_blocking(move || {
+                    // `to` can already be a hard link to `from`, e.g. from an earlier copy.
+                    // Renaming the staged link over it would do nothing, and leave the staged
+                    // link behind.
+                    if is_same_file(&from, &to) {
+                        return Ok(());
+                    }
                     loop {
                         let staged = staged_upload_path(&to, &id.to_string());
                         // Stage via a temporary hard link; the source is already durable so the
@@ -961,6 +967,12 @@ fn rename(from: &std::path::Path, to: &std::path::Path, fsync: bool) -> io::Resu
         }
     }
     Ok(())
+}
+
+/// Returns true if `to` is `from` itself or another hard link to it, but not if it is a symlink.
+fn is_same_file(from: &std::path::Path, to: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(to).is_ok_and(|m| m.is_file())
+        && same_file::is_same_file(from, to).unwrap_or(false)
 }
 
 /// Hard-links `original` to `link`, then — when `fsync` is enabled — fsyncs `link`'s parent
@@ -1677,6 +1689,35 @@ mod tests {
             let actual = get.bytes().await.unwrap();
             assert_eq!(actual.as_ref(), b"12345678");
         });
+    }
+
+    #[tokio::test]
+    async fn repeated_copy_leaves_no_staged_files() {
+        let root = TempDir::new().unwrap();
+        let integration = LocalFileSystem::new_with_prefix(root.path()).unwrap();
+
+        let a = Path::from("a");
+        let b = Path::from("b");
+        integration.put(&a, "first".into()).await.unwrap();
+        for _ in 0..3 {
+            integration.copy(&a, &b).await.unwrap();
+        }
+        integration.copy(&a, &a).await.unwrap();
+
+        let mut files: Vec<_> = fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        files.sort();
+        assert_eq!(files, ["a", "b"]);
+
+        // The copy is still independent of the source, and can be replaced by a new one
+        integration.put(&a, "second".into()).await.unwrap();
+        let bytes = integration.get(&b).await.unwrap().bytes().await.unwrap();
+        assert_eq!(bytes, "first");
+        integration.copy(&a, &b).await.unwrap();
+        let bytes = integration.get(&b).await.unwrap().bytes().await.unwrap();
+        assert_eq!(bytes, "second");
     }
 
     #[tokio::test]
