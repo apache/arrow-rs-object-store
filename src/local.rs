@@ -56,17 +56,8 @@ pub(crate) enum Error {
     #[error("Unable to walk dir: {}", source)]
     UnableToWalkDir { source: walkdir::Error },
 
-    #[error("Unable to get parent dir of path {}", path.display())]
-    UnableToGetParentDir { path: std::path::PathBuf },
-
     #[error("Unable to close file {}: {source}", path.display())]
     UnableToCloseFile { source: io::Error, path: PathBuf },
-
-    #[error("Unable to read directory {}: {}", dir.display(), source)]
-    UnableToReadDirectory {
-        source: io::Error,
-        dir: std::path::PathBuf,
-    },
 
     #[error("Unable to access metadata for {}: {}", path, source)]
     Metadata {
@@ -88,6 +79,9 @@ pub(crate) enum Error {
 
     #[error("Unable to delete file {}: {}", path.display(), source)]
     UnableToDeleteFile { source: io::Error, path: PathBuf },
+
+    #[error("Unable to delete directory {}: {}", path.display(), source)]
+    UnableToDeleteDirectory { source: io::Error, path: PathBuf },
 
     #[error("Unable to open file {}: {}", path.display(), source)]
     UnableToOpenFile { source: io::Error, path: PathBuf },
@@ -791,57 +785,25 @@ impl ObjectStore for LocalFileSystem {
     }
 }
 
-fn all_parts(target_path: &std::path::Path, id: &MultipartId) -> Result<BTreeSet<PathBuf>> {
-    let staging_path = staged_upload_path(target_path, id.as_str());
-    let Some(dir) = staging_path.parent() else {
-        return Ok(Default::default());
-    };
-
-    let id = id.to_string();
-    let mut bts = BTreeSet::new();
-    for entry in std::fs::read_dir(dir).map_err(|source| Error::UnableToReadDirectory {
-        source,
-        dir: dir.to_owned(),
-    })? {
-        let dir_entry = entry
-            .map_err(|source| Error::UnableToReadDirectory {
-                source,
-                dir: dir.to_owned(),
-            })?
-            .path();
-        if dir_entry == staging_path {
-            continue;
-        }
-
-        let file_name = dir_entry.file_name().and_then(|os| os.to_str());
-        let Some(file_name) = file_name else {
-            continue;
-        };
-        let mut filename_parts = file_name.splitn(3, '#');
-        let _base = filename_parts.next();
-        let Some(multipart_id) = filename_parts.next() else {
-            continue;
-        };
-        if multipart_id != id {
-            continue;
-        }
-        if filename_parts.next().is_some() {
-            bts.insert(dir_entry);
-        }
-    }
-    Ok(bts)
-}
-
 #[async_trait]
 impl MultipartStore for LocalFileSystem {
     async fn create_multipart(&self, path: &Path) -> Result<MultipartId> {
         let path = self.path_to_filesystem(path)?;
-        // create an empty staging file at "{path}#{multipart_id}" as a placeholder and to prevent
-        // simultaneous multipart writes for the same target Path from writing parts for the same
-        // multipart id.
-        let (_file, _path, multipart_id) = new_staged_upload(&path, self.fsync)?;
-
-        Ok(multipart_id.to_string())
+        let fsync = self.fsync;
+        maybe_spawn_blocking(move || {
+            // create an empty staging file at "{path}#{multipart_id}" as a placeholder and to prevent
+            // simultaneous multipart writes for the same target Path from writing parts for the same
+            // multipart id.
+            let (_file, _path, multipart_id) = new_staged_upload(&path, fsync)?;
+            let multipart_id = multipart_id.to_string();
+            let part_dir = staged_upload_part_directory(&path, multipart_id.as_str());
+            std::fs::create_dir_all(&part_dir).map_err(|source| Error::UnableToCreateDir {
+                source,
+                path: part_dir,
+            })?;
+            Ok(multipart_id)
+        })
+        .await
     }
 
     async fn put_part(
@@ -853,19 +815,18 @@ impl MultipartStore for LocalFileSystem {
     ) -> Result<PartId> {
         let target_path = self.path_to_filesystem(location)?;
         let staging_path = staged_upload_path(&target_path, id);
-        if !staging_path.exists() {
-            return Err(Error::MultipartUploadNotFound {
-                path: staging_path,
-                id: id.clone(),
-            }
-            .into());
-        }
         let content_id = part_idx.to_string();
 
         let id = id.clone();
         maybe_spawn_blocking(move || {
-            let part_path =
-                staged_upload_part_path(&target_path, id.to_string().as_str(), content_id.as_str());
+            if !staging_path.exists() {
+                return Err(Error::MultipartUploadNotFound {
+                    path: staging_path,
+                    id: id.clone(),
+                }
+                .into());
+            }
+            let part_path = staged_upload_part_path(&target_path, id.as_str(), content_id.as_str());
             let mut file = OpenOptions::new()
                 .write(true)
                 .truncate(true)
@@ -901,34 +862,53 @@ impl MultipartStore for LocalFileSystem {
         }
         let target_path = self.path_to_filesystem(location)?;
         let staging_path = staged_upload_path(&target_path, id);
-        if !staging_path.exists() {
-            return Err(Error::MultipartUploadNotFound {
-                path: staging_path.clone(),
-                id: id.clone(),
-            }
-            .into());
-        }
+        let part_dir = staged_upload_part_directory(&target_path, id.as_str());
         let fsync = self.fsync;
-        let mut staging_file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&staging_path)
-            .map_err(|source| Error::UnableToOpenFile {
-                source,
-                path: staging_path.clone(),
-            })?;
-
         let id = id.clone();
         maybe_spawn_blocking(move || {
-            let mut all_parts = all_parts(&target_path, &id)?;
+            if !staging_path.exists() && part_dir.exists() {
+                // it's possible if the staging path doesn't exist that a previous attempt failed during
+                // an attempt to remove the staged upload part directory. if that's the case then we
+                // should try removing the staged upload part directory now
+                std::fs::remove_dir_all(&part_dir).map_err(|source| {
+                    Error::UnableToDeleteDirectory {
+                        source,
+                        path: part_dir,
+                    }
+                })?;
+                let metadata = target_path.metadata().map_err(|e| Error::Metadata {
+                    source: e.into(),
+                    path: staging_path.to_string_lossy().to_string(),
+                })?;
+                return Ok(PutResult {
+                    e_tag: Some(get_etag(&metadata)),
+                    version: None,
+                    extensions: Default::default(),
+                });
+            } else if !staging_path.exists() {
+                return Err(Error::MultipartUploadNotFound {
+                    path: staging_path.clone(),
+                    id: id.clone(),
+                }
+                .into());
+            }
+
+            let mut staging_file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&staging_path)
+                .map_err(|source| Error::UnableToOpenFile {
+                    source,
+                    path: staging_path.clone(),
+                })?;
+
             for part in parts {
                 let part_path = staged_upload_part_path(
                     &target_path,
                     id.to_string().as_str(),
                     part.content_id.as_str(),
                 );
-                all_parts.remove(&part_path);
                 let mut part_file =
                     OpenOptions::new()
                         .read(true)
@@ -954,16 +934,20 @@ impl MultipartStore for LocalFileSystem {
                     path: part_path,
                 })?;
             }
-            for path in all_parts.into_iter() {
-                std::fs::remove_file(&path)
-                    .map_err(|source| Error::UnableToDeleteFile { source, path })?;
-            }
             let metadata = staging_file.metadata().map_err(|e| Error::Metadata {
                 source: e.into(),
                 path: staging_path.to_string_lossy().to_string(),
             })?;
 
             finish_staged_rename(staging_file, &staging_path, &target_path, fsync)?;
+
+            let part_dir = staged_upload_part_directory(&target_path, id.as_str());
+            std::fs::remove_dir_all(&part_dir).map_err(|source| {
+                Error::UnableToDeleteDirectory {
+                    source,
+                    path: part_dir,
+                }
+            })?;
 
             Ok(PutResult {
                 e_tag: Some(get_etag(&metadata)),
@@ -979,16 +963,18 @@ impl MultipartStore for LocalFileSystem {
         let id = id.to_string();
         let staging_path = staged_upload_path(&target_path, id.as_str());
         let config = Arc::clone(&self.config);
-        let fsync = self.fsync;
+        let part_dir = staged_upload_part_directory(&target_path, id.as_str());
         maybe_spawn_blocking(move || {
-            let all_parts = all_parts(&target_path, &id)?;
-
-            for path in all_parts.into_iter() {
-                std::fs::remove_file(&path)
-                    .map_err(|source| Error::UnableToDeleteFile { source, path })?;
+            if part_dir.exists() {
+                std::fs::remove_dir_all(&part_dir).map_err(|source| {
+                    Error::UnableToDeleteDirectory {
+                        source,
+                        path: part_dir,
+                    }
+                })?;
             }
 
-            Self::delete_fs_path(config, true, &staging_path, fsync)?;
+            Self::delete_fs_path(config, true, &staging_path, false)?;
 
             Ok(())
         })
@@ -1028,7 +1014,7 @@ impl LocalFileSystem {
             })
         } else {
             if fsync {
-                fsync_parent_dir(&path).map_err(|source| Error::UnableToSyncFile {
+                fsync_parent_dir(path).map_err(|source| Error::UnableToSyncFile {
                     source,
                     path: path.to_path_buf(),
                 })?;
@@ -1329,12 +1315,23 @@ fn staged_upload_path(dest: &std::path::Path, suffix: &str) -> PathBuf {
     staging_path.into()
 }
 
+/// Returns an upload part directory path for the given multipart_id.
+fn staged_upload_part_directory(dest: &std::path::Path, multipart_id: &str) -> PathBuf {
+    let mut part_path = dest.as_os_str().to_owned();
+    part_path.push("#");
+    part_path.push(multipart_id);
+    part_path.push("#parts");
+    part_path.push("/");
+    part_path.into()
+}
+
 /// Returns a unique upload part path for the given destination, multipart id, and part id.
 fn staged_upload_part_path(dest: &std::path::Path, multipart_id: &str, part_id: &str) -> PathBuf {
     let mut part_path = dest.as_os_str().to_owned();
     part_path.push("#");
     part_path.push(multipart_id);
-    part_path.push("#");
+    part_path.push("#parts");
+    part_path.push("/");
     part_path.push(part_id);
     part_path.into()
 }
