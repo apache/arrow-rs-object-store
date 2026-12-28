@@ -53,6 +53,14 @@ pub enum Attribute {
     /// `StorageClass` is used as the name for this attribute because 2 of the 3 storage providers
     /// use that name
     StorageClass,
+    /// Specifies a canned access control policy to apply when uploading an object.
+    /// The value is passed through to the backend as-is: S3 uses `x-amz-acl` and GCS uses
+    /// `x-goog-acl`. Azure and HTTP ignore this attribute and emit a warning.
+    /// This attribute is not returned when reading an object.
+    ///
+    /// See [AWS canned ACLs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/acl-overview.html#canned-acl)
+    /// and [GCP predefined ACLs](https://cloud.google.com/storage/docs/access-control/lists#predefined-acl).
+    Acl,
     /// Specifies a user-defined metadata field for the object
     ///
     /// The String is a user-defined key

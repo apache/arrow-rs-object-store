@@ -1585,6 +1585,67 @@ mod tests {
         }
     }
 
+    /// Reads the access control list of an object with `GetObjectAcl`
+    async fn get_object_acl(integration: &AmazonS3, path: &Path) -> String {
+        let response = integration
+            .client
+            .request(Method::GET, path)
+            .query(&[("acl", "")])
+            .idempotent(true)
+            .send()
+            .await
+            .unwrap();
+        response.into_body().text().await.unwrap()
+    }
+
+    /// Uploads objects with and without [`Attribute::Acl`] and checks the grants S3 applied
+    async fn canned_acl(integration: &AmazonS3) {
+        use crate::{Attribute, Attributes};
+
+        const ALL_USERS: &str = "http://acs.amazonaws.com/groups/global/AllUsers";
+        const AUTHENTICATED_USERS: &str =
+            "http://acs.amazonaws.com/groups/global/AuthenticatedUsers";
+
+        let public = Path::from("canned_acl/public-read");
+        let opts = Attributes::from_iter([(Attribute::Acl, "public-read")]).into();
+        match integration.put_opts(&public, "data".into(), opts).await {
+            Ok(_) => {}
+            // Buckets with S3 Object Ownership set to "bucket owner enforced" reject ACLs
+            Err(e) if e.to_string().contains("AccessControlListNotSupported") => {
+                eprintln!("Skipping canned ACL test: the bucket does not support ACLs");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        }
+
+        let authenticated = Path::from("canned_acl/authenticated-read");
+        let opts = Attributes::from_iter([(Attribute::Acl, "authenticated-read")]).into();
+        let mut upload = integration
+            .put_multipart_opts(&authenticated, opts)
+            .await
+            .unwrap();
+        upload.put_part("data".into()).await.unwrap();
+        upload.complete().await.unwrap();
+
+        let default = Path::from("canned_acl/default");
+        integration.put(&default, "data".into()).await.unwrap();
+
+        let acl = get_object_acl(integration, &public).await;
+        assert!(acl.contains(ALL_USERS), "{acl}");
+
+        let acl = get_object_acl(integration, &authenticated).await;
+        assert!(acl.contains(AUTHENTICATED_USERS), "{acl}");
+        assert!(!acl.contains(ALL_USERS), "{acl}");
+
+        let acl = get_object_acl(integration, &default).await;
+        assert!(!acl.contains(ALL_USERS), "{acl}");
+        assert!(!acl.contains(AUTHENTICATED_USERS), "{acl}");
+
+        for path in [&public, &authenticated, &default] {
+            integration.delete(path).await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn s3_test() {
         maybe_skip_integration!();
@@ -1616,8 +1677,9 @@ mod tests {
         list_paginated(&integration, &integration).await;
         response_extensions(&integration, true).await;
 
-        // Object tagging is not supported by S3 Express One Zone
+        // Object tagging and ACLs are not supported by S3 Express One Zone
         if config.session_provider.is_none() {
+            canned_acl(&integration).await;
             tagging(
                 Arc::new(AmazonS3 {
                     client: Arc::clone(&integration.client),
