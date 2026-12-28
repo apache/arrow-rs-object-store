@@ -2048,9 +2048,10 @@ mod tests {
             "expected Error::Generic, got {err:?}"
         );
         let is_incomplete_message =
-            std::iter::successors(Some(&err as &dyn std::error::Error), |e| e.source())
-                .filter_map(|e| e.downcast_ref::<hyper::Error>())
-                .any(hyper::Error::is_incomplete_message);
+            std::iter::successors(Some(&err as &dyn std::error::Error), |e| e.source()).any(|e| {
+                e.downcast_ref()
+                    .is_some_and(hyper::Error::is_incomplete_message)
+            });
         assert!(
             is_incomplete_message,
             "hyper IncompleteMessage not found in source chain: {err}"
