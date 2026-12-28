@@ -445,6 +445,7 @@ mod tests {
     const CFG: HeaderConfig = HeaderConfig {
         etag_required: false,
         last_modified_required: false,
+        stored_size_header: None,
         version_header: None,
         user_defined_metadata_prefix: Some("x-test-meta-"),
     };
@@ -505,6 +506,54 @@ mod tests {
         let resp = make_response(6, StatusCode::PARTIAL_CONTENT, Some("bytes 2-3/6"), None);
         let err = get_range_meta(CFG, &path, Some(&GetRange::Suffix(4)), &resp).unwrap_err();
         assert_eq!(err.to_string(), "Requested 2..6, got 2..4");
+    }
+
+    #[test]
+    fn test_get_missing_content_length() {
+        // Mirrors the GCS config: size falls back to x-goog-stored-content-length.
+        const RELAXED: HeaderConfig = HeaderConfig {
+            stored_size_header: Some("x-goog-stored-content-length"),
+            ..CFG
+        };
+        let path = Path::from("test");
+
+        let resp = |headers: &[(&str, &str)]| {
+            let mut builder = http::Response::builder().status(StatusCode::OK);
+            for (k, v) in headers {
+                builder = builder.header(*k, *v);
+            }
+            builder.body(()).unwrap().into_parts().0
+        };
+
+        // No Content-Length, stored-size header present -> best-effort size from fallback.
+        let r = resp(&[("x-goog-stored-content-length", "355")]);
+        let (range, meta) = get_range_meta(RELAXED, &path, None, &r).unwrap();
+        assert_eq!(meta.size, 355);
+        assert_eq!(range, 0..355);
+
+        // No Content-Length and the stored-size header also absent -> still an error.
+        let r = resp(&[]);
+        let err = get_range_meta(RELAXED, &path, None, &r).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Content-Length Header missing from response"
+        );
+
+        // A present Content-Length always wins over the fallback.
+        let r = resp(&[
+            ("content-length", "10"),
+            ("x-goog-stored-content-length", "355"),
+        ]);
+        let (_, meta) = get_range_meta(RELAXED, &path, None, &r).unwrap();
+        assert_eq!(meta.size, 10);
+
+        // With the strict default (S3/Azure), a missing Content-Length is still fatal.
+        let r = resp(&[]);
+        let err = get_range_meta(CFG, &path, None, &r).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Content-Length Header missing from response"
+        );
     }
 
     #[test]
@@ -587,6 +636,65 @@ mod http_tests {
     impl From<Chunked> for HttpResponseBody {
         fn from(value: Chunked) -> Self {
             Self::new(value)
+        }
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn test_get_range_body_length() {
+        let mock = MockServer::new().await;
+        let store = HttpBuilder::new()
+            .with_client_options(ClientOptions::new().with_allow_http(true))
+            .with_url(mock.url())
+            .build()
+            .unwrap();
+        let path = Path::from("test");
+
+        // A transport error triggers a retry. The retry covers the original range
+        // but ends cleanly after five bytes, without a Content-Length header.
+        mock.push(
+            Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(CONTENT_RANGE, "bytes 0-9/10")
+                .header(CONTENT_LENGTH, 10)
+                .header(ETAG, "abc")
+                .body(Chunked::new(vec![Ok(Bytes::from_static(b"he")), Err(())]))
+                .unwrap(),
+        );
+        mock.push_fn(|req| {
+            assert_eq!(req.headers()[RANGE], "bytes=2-9");
+            Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(CONTENT_RANGE, "bytes 0-9/10")
+                .header(ETAG, "abc")
+                .body(Chunked::new(vec![Ok(Bytes::from_static(b"hello"))]))
+                .unwrap()
+        });
+        let err = store.get_range(&path, 0..10).await.unwrap_err();
+        assert!(
+            err.to_string().contains("expected 10 bytes, got 5"),
+            "{err}"
+        );
+
+        // The first response can also have a complete HTTP body whose length
+        // disagrees with Content-Range.
+        for body in ["ab", "abc", "abcd"] {
+            mock.push(
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(CONTENT_RANGE, "bytes 5-7/10")
+                    .header(CONTENT_LENGTH, body.len())
+                    .body(body.to_string())
+                    .unwrap(),
+            );
+            let result = store.get_range(&path, 5..8).await;
+            if body.len() == 3 {
+                assert_eq!(result.unwrap().as_ref(), b"abc");
+            } else {
+                let err = result.unwrap_err();
+                let message = format!("expected 3 bytes, got {}", body.len());
+                assert!(err.to_string().contains(&message), "{err}");
+            }
         }
     }
 
@@ -719,15 +827,15 @@ mod http_tests {
 
             Response::builder()
                 .status(StatusCode::PARTIAL_CONTENT)
-                .header(CONTENT_LENGTH, 3)
+                .header(CONTENT_LENGTH, 4)
                 .header(ETAG, "123")
                 .header(CONTENT_RANGE, "bytes 6-9/10")
-                .body("123".to_string())
+                .body("1234".to_string())
                 .unwrap()
         });
 
         let ret = store.get(&path).await.unwrap().bytes().await.unwrap();
-        assert_eq!(ret.as_ref(), b"banana123");
+        assert_eq!(ret.as_ref(), b"banana1234");
 
         // Should retry multiple times
         mock.push(

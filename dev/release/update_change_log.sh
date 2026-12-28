@@ -29,8 +29,8 @@
 
 set -e
 
-SINCE_TAG="v0.14.1"
-FUTURE_RELEASE="v0.14.2"
+SINCE_TAG="v0.14.2"
+FUTURE_RELEASE="v0.14.3"
 
 SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SOURCE_TOP_DIR="$(cd "${SOURCE_DIR}/../../" && pwd)"

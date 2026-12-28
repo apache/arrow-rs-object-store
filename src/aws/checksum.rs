@@ -18,6 +18,24 @@
 use crate::config::Parse;
 use std::str::FromStr;
 
+pub(super) const MD5_AVAILABLE: bool = cfg!(feature = "md-5");
+
+#[cfg(feature = "md-5")]
+pub(super) fn md5_base64(data: &[u8]) -> crate::Result<String> {
+    use base64::Engine;
+    use base64::prelude::BASE64_STANDARD;
+    use md5::{Digest, Md5};
+
+    Ok(BASE64_STANDARD.encode(Md5::digest(data)))
+}
+
+#[cfg(not(feature = "md-5"))]
+pub(super) fn md5_base64(_: &[u8]) -> crate::Result<String> {
+    Err(crate::Error::NotSupported {
+        source: "MD5 support requires the md-5 feature (enabled by aws-base and aws)".into(),
+    })
+}
+
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

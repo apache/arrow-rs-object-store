@@ -19,59 +19,72 @@
 
 # Changelog
 
-## [v0.14.2](https://github.com/apache/arrow-rs-object-store/tree/v0.14.2) (2026-09-11)
+## [v0.14.3](https://github.com/apache/arrow-rs-object-store/tree/v0.14.3) (2026-12-09)
 
-[Full Changelog](https://github.com/apache/arrow-rs-object-store/compare/v0.14.1...v0.14.2)
+[Full Changelog](https://github.com/apache/arrow-rs-object-store/compare/v0.14.2...v0.14.3)
+
+The minimum supported Rust version increased from 1.85 to 1.95. [\#935](https://github.com/apache/arrow-rs-object-store/pull/935)
 
 **Implemented enhancements:**
 
-- Implement `Clone` for `MicrosoftAzure` [\#824](https://github.com/apache/arrow-rs-object-store/issues/824)
-- Support URLs for jurisdiction-restricted buckets on R2 [\#814](https://github.com/apache/arrow-rs-object-store/issues/814)
-- Lightweight DNS cache with shuffle to prevent DNS flooding [\#726](https://github.com/apache/arrow-rs-object-store/issues/726)
-- Allow presigning object\_store multipart uploads  [\#271](https://github.com/apache/arrow-rs-object-store/issues/271)
-- Allow specifying `Content-Type` when signing object\_store PUT requests [\#270](https://github.com/apache/arrow-rs-object-store/issues/270)
+- Add a doc example for using a custom http client [\#454](https://github.com/apache/arrow-rs-object-store/issues/454)
+- \[object\_store\] consider migrating `humantime` to `jiff` [\#292](https://github.com/apache/arrow-rs-object-store/issues/292)
 
 **Fixed bugs:**
 
-- Incomplete ASF license header in `src/client/s3.rs` \(caused -1 vote on 0.14.2 RC1\) [\#853](https://github.com/apache/arrow-rs-object-store/issues/853)
-- WriteMultipart::finish should abort after part upload failure [\#818](https://github.com/apache/arrow-rs-object-store/issues/818)
-- The 1.85 MSRV is inaccurate with all features [\#811](https://github.com/apache/arrow-rs-object-store/issues/811)
-- When the backend service returns an HTTP 500, the object store panics [\#414](https://github.com/apache/arrow-rs-object-store/issues/414)
-
-**Documentation updates:**
-
-- Docs: point users uploading large objects at the multipart API [\#839](https://github.com/apache/arrow-rs-object-store/pull/839) ([alamb](https://github.com/alamb))
-- \[object-store\]: update release schedule [\#834](https://github.com/apache/arrow-rs-object-store/pull/834) ([alamb](https://github.com/alamb))
-- Add doc example for multipart upload to `GoogleCloudStorage::create_multipart` [\#803](https://github.com/apache/arrow-rs-object-store/pull/803) ([alamb](https://github.com/alamb))
-- Add doc example for multipart upload to `MicrosoftAzure::create_multipart` [\#802](https://github.com/apache/arrow-rs-object-store/pull/802) ([alamb](https://github.com/alamb))
-- Add doc example for multipart upload to AmazonS3::create\_multipart [\#801](https://github.com/apache/arrow-rs-object-store/pull/801) ([alamb](https://github.com/alamb))
+- GCS V4 signed URLs fail with `SignatureDoesNotMatch` when object path contains RFC 3986 sub-delimiters \(e.g. `=`\) [\#930](https://github.com/apache/arrow-rs-object-store/issues/930)
+- S3 HTTPS URL parsing drops the first key segment for buckets starting with `s3` [\#871](https://github.com/apache/arrow-rs-object-store/issues/871)
+- BufWriter panic [\#810](https://github.com/apache/arrow-rs-object-store/issues/810)
+- GoogleCloudStorageBuilder `with_skip_signature(true)` still attempting to fetch credentials [\#520](https://github.com/apache/arrow-rs-object-store/issues/520)
 
 **Closed issues:**
 
-- Regression: `ClientOptions` no longer `UnwindSafe`/`RefUnwindSafe` after custom DNS resolver support \(\#728\) [\#835](https://github.com/apache/arrow-rs-object-store/issues/835)
-- Using `PutMode::Create` on Azure puts doesn't return `AlreadyExists` on failure [\#829](https://github.com/apache/arrow-rs-object-store/issues/829)
-- Release object store `0.14.1` \(non-breaking\) - Target August 2026 [\#761](https://github.com/apache/arrow-rs-object-store/issues/761)
-- Expose underlying object store capabilities \(e.g. ordered listing, negative ranges\) [\#675](https://github.com/apache/arrow-rs-object-store/issues/675)
+- Incorrect error classification and signing for conditional S3 Express copies [\#927](https://github.com/apache/arrow-rs-object-store/issues/927)
+- Use the JSON API batch endpoint for `GoogleCloudStorage::delete_stream` [\#924](https://github.com/apache/arrow-rs-object-store/issues/924)
+- S3 HTTP 200 XML `<Error>` substring check breaks valid keys and `CopyObject` silently succeeds on other HTTP 200 errors [\#919](https://github.com/apache/arrow-rs-object-store/issues/919)
+- Enable S3 to be used without MD5 [\#915](https://github.com/apache/arrow-rs-object-store/issues/915)
+- Retry loop retries 501 Not Implemented [\#914](https://github.com/apache/arrow-rs-object-store/issues/914)
+- RUSTSEC-2026-0542: humantime unmaintained [\#910](https://github.com/apache/arrow-rs-object-store/issues/910)
+- GetResult::bytes returns Ok with fewer bytes than the validated range when the body ends early [\#902](https://github.com/apache/arrow-rs-object-store/issues/902)
+- Add an error variant for throttled requests \(429 / 503 SlowDown\) [\#901](https://github.com/apache/arrow-rs-object-store/issues/901)
+- CI: MinIO image pull fails in Emulator Tests [\#897](https://github.com/apache/arrow-rs-object-store/issues/897)
+- RAT CI fails to install Python 3.8 on Ubuntu 26.04 [\#895](https://github.com/apache/arrow-rs-object-store/issues/895)
+- Return errors instead of panicking on invalid endpoints [\#893](https://github.com/apache/arrow-rs-object-store/issues/893)
+- AWS: list requests are signed without ClientOptions default headers \(sent unsigned, S3 403 HeadersNotSigned\) [\#877](https://github.com/apache/arrow-rs-object-store/issues/877)
+- List requests do not map HTTP status codes to error variants, so 403 and 404 both become `Error::Generic` [\#851](https://github.com/apache/arrow-rs-object-store/issues/851)
+- Release object store `0.14.2` \(non-breaking\) - Target September 2026 [\#832](https://github.com/apache/arrow-rs-object-store/issues/832)
 
 **Merged pull requests:**
 
-- Restore missing first line of ASF license header in `src/client/s3.rs` [\#854](https://github.com/apache/arrow-rs-object-store/pull/854) ([alamb](https://github.com/alamb))
-- feat: retry failed multipart part uploads [\#849](https://github.com/apache/arrow-rs-object-store/pull/849) ([criccomini](https://github.com/criccomini))
-- build\(deps\): bump taiki-e/install-action from 2.85.5 to 2.86.1 [\#842](https://github.com/apache/arrow-rs-object-store/pull/842) ([dependabot[bot]](https://github.com/apps/dependabot))
-- Restore `UnwindSafe`/`RefUnwindSafe` on `ClientOptions` by bounding `DnsResolver` [\#836](https://github.com/apache/arrow-rs-object-store/pull/836) ([alamb](https://github.com/alamb))
-- Return AlreadyExists in azure backend when using PutMode::Create and precondition fails [\#830](https://github.com/apache/arrow-rs-object-store/pull/830) ([itsjunetime](https://github.com/itsjunetime))
-- Signer: reexport `url::Url` and `http::Method` types in the `signer` module [\#827](https://github.com/apache/arrow-rs-object-store/pull/827) ([Tpt](https://github.com/Tpt))
-- Derive `Clone` for `MicrosoftAzure` [\#825](https://github.com/apache/arrow-rs-object-store/pull/825) ([kylebarron](https://github.com/kylebarron))
-- build\(deps\): bump taiki-e/install-action from 2 to 2.85.5 [\#823](https://github.com/apache/arrow-rs-object-store/pull/823) ([dependabot[bot]](https://github.com/apps/dependabot))
-- Fix \#818 - WriteMultipart::finish should abort after part upload failure [\#819](https://github.com/apache/arrow-rs-object-store/pull/819) ([anson-vandoren](https://github.com/anson-vandoren))
-- Support R2 URLs with jurisdictions [\#815](https://github.com/apache/arrow-rs-object-store/pull/815) ([Kharacternyk](https://github.com/Kharacternyk))
-- build\(deps\): update base64 requirement from 0.22 to 0.23 [\#813](https://github.com/apache/arrow-rs-object-store/pull/813) ([dependabot[bot]](https://github.com/apps/dependabot))
-- fix: restore 1.85 MSRV and fix MSRV CI [\#812](https://github.com/apache/arrow-rs-object-store/pull/812) ([LDeakin](https://github.com/LDeakin))
-- build\(deps\): bump actions/setup-python from 6 to 7 [\#809](https://github.com/apache/arrow-rs-object-store/pull/809) ([dependabot[bot]](https://github.com/apps/dependabot))
-- build\(deps\): bump actions/setup-node from 6 to 7 [\#804](https://github.com/apache/arrow-rs-object-store/pull/804) ([dependabot[bot]](https://github.com/apps/dependabot))
-- feat: presigned URLs with extra query params and signed headers \(SignedUrlOptions\) [\#771](https://github.com/apache/arrow-rs-object-store/pull/771) ([zfarrell](https://github.com/zfarrell))
-- feat: Support custom DNS resolver [\#728](https://github.com/apache/arrow-rs-object-store/pull/728) ([kdn36](https://github.com/kdn36))
-
-
-
-\* *This Changelog was automatically generated by [github_changelog_generator](https://github.com/github-changelog-generator/github-changelog-generator)*
+- Fix S3 Copy If Not Exists on S3 Express [\#945](https://github.com/apache/arrow-rs-object-store/pull/945) ([tustvold](https://github.com/tustvold))
+- Fix the attributes integration test on real GCS [\#944](https://github.com/apache/arrow-rs-object-store/pull/944) ([alamb](https://github.com/alamb))
+- Retry S3 MultipartStore::abort\_multipart on timeout [\#943](https://github.com/apache/arrow-rs-object-store/pull/943) ([alamb](https://github.com/alamb))
+- fix: map HTTP status codes for S3, GCS, and Azure list requests [\#940](https://github.com/apache/arrow-rs-object-store/pull/940) ([ychampion](https://github.com/ychampion))
+- Fix collapsible\_if Clippy warnings after the MSRV bump [\#939](https://github.com/apache/arrow-rs-object-store/pull/939) ([alamb](https://github.com/alamb))
+- build: replace unmaintained humantime dependency with a copy [\#938](https://github.com/apache/arrow-rs-object-store/pull/938) ([alamb](https://github.com/alamb))
+- build\(deps\): update windows-sys requirement from 0.61.2 to 0.101.0 [\#937](https://github.com/apache/arrow-rs-object-store/pull/937) ([alamb](https://github.com/alamb))
+- test: cover duration config parsing and formatting [\#936](https://github.com/apache/arrow-rs-object-store/pull/936) ([alamb](https://github.com/alamb))
+- Raise the minimum supported Rust version to 1.95 [\#935](https://github.com/apache/arrow-rs-object-store/pull/935) ([alamb](https://github.com/alamb))
+- ci: automatically mark stale PRs and close them [\#934](https://github.com/apache/arrow-rs-object-store/pull/934) ([alamb](https://github.com/alamb))
+- fix: do not retry 501 Not Implemented [\#933](https://github.com/apache/arrow-rs-object-store/pull/933) ([VanshajPoonia](https://github.com/VanshajPoonia))
+- Sign the GCS URL path as is, remove redundant canonicalize\_path [\#932](https://github.com/apache/arrow-rs-object-store/pull/932) ([alamb](https://github.com/alamb))
+- fix\(gcp\): percent-encode path segments in GCS V4 signed URLs [\#931](https://github.com/apache/arrow-rs-object-store/pull/931) ([rlamarche](https://github.com/rlamarche))
+- feat: expose terminal retry response details [\#929](https://github.com/apache/arrow-rs-object-store/pull/929) ([luma-shangma](https://github.com/luma-shangma))
+- feat\(gcp\): use JSON API batch requests for `delete_stream` [\#925](https://github.com/apache/arrow-rs-object-store/pull/925) ([shanielh](https://github.com/shanielh))
+- fix: return an error when a GET body is shorter or longer than its range [\#923](https://github.com/apache/arrow-rs-object-store/pull/923) ([yutianjiang39](https://github.com/yutianjiang39))
+- fix\(aws\): parse XML Error root for S3 HTTP 200 errors [\#921](https://github.com/apache/arrow-rs-object-store/pull/921) ([hcrosse](https://github.com/hcrosse))
+- feat\(aws\): add `aws-core` feature for S3 without MD5 [\#916](https://github.com/apache/arrow-rs-object-store/pull/916) ([eoinfennessy](https://github.com/eoinfennessy))
+- build\(deps\): update nix requirement from 0.31.1 to 0.32.0 [\#911](https://github.com/apache/arrow-rs-object-store/pull/911) ([dependabot\[bot\]](https://github.com/apps/dependabot))
+- fix\(aws\): populate default headers for list requests [\#907](https://github.com/apache/arrow-rs-object-store/pull/907) ([filippoGRiva](https://github.com/filippoGRiva))
+- docs: add an example of injecting headers with a custom HttpConnector [\#900](https://github.com/apache/arrow-rs-object-store/pull/900) ([linzch3](https://github.com/linzch3))
+- ci: use RustFS for presigned URL tests [\#898](https://github.com/apache/arrow-rs-object-store/pull/898) ([ddupg](https://github.com/ddupg))
+- ci: use Python 3.x for RAT [\#896](https://github.com/apache/arrow-rs-object-store/pull/896) ([ddupg](https://github.com/ddupg))
+- fix: return errors instead of panicking on invalid requests [\#894](https://github.com/apache/arrow-rs-object-store/pull/894) ([ddupg](https://github.com/ddupg))
+- build\(deps\): update parking\_lot requirement from 0.12 to 0.13 [\#887](https://github.com/apache/arrow-rs-object-store/pull/887) ([dependabot\[bot\]](https://github.com/apps/dependabot))
+- fix: preserve S3 HTTPS keys for s3-prefixed buckets [\#872](https://github.com/apache/arrow-rs-object-store/pull/872) ([mag1cfrog](https://github.com/mag1cfrog))
+- fix: honor GCS skip\_signature during uploads [\#861](https://github.com/apache/arrow-rs-object-store/pull/861) ([RanaPriyansh](https://github.com/RanaPriyansh))
+- Retry 409 Conflict for `PutMode::Create` conditional puts in the S3 backend [\#852](https://github.com/apache/arrow-rs-object-store/pull/852) ([adriancaruana](https://github.com/adriancaruana))
+- build\(deps\): update quick-xml requirement from 0.41.0 to 0.42.0 [\#847](https://github.com/apache/arrow-rs-object-store/pull/847) ([dependabot\[bot\]](https://github.com/apps/dependabot))
+- aws: add opt-in dual-stack endpoint generation [\#828](https://github.com/apache/arrow-rs-object-store/pull/828) ([pdeva](https://github.com/pdeva))
+- fix: return an error instead of panicking when a BufWriter is reused after an error [\#816](https://github.com/apache/arrow-rs-object-store/pull/816) ([hindriix](https://github.com/hindriix))
+- fix: accept GCS gzip responses without Content-Length [\#782](https://github.com/apache/arrow-rs-object-store/pull/782) ([nkemnitz](https://github.com/nkemnitz))

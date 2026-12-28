@@ -120,6 +120,8 @@ pub struct GoogleCloudStorageBuilder {
     crypto: Option<Arc<dyn CryptoProvider>>,
     /// Skip signing requests
     skip_signature: ConfigValue<bool>,
+    /// Disable bulk delete
+    disable_bulk_delete: ConfigValue<bool>,
     /// Credentials for sign url
     signing_credentials: Option<GcpSigningCredentialProvider>,
     /// The [`HttpConnector`] to use
@@ -201,6 +203,15 @@ pub enum GoogleConfigKey {
     /// - `skip_signature`
     SkipSignature,
 
+    /// Disable bulk delete (JSON API batch requests, `POST /batch/storage/v1`)
+    ///
+    /// See [`GoogleCloudStorageBuilder::with_disable_bulk_delete`] for details.
+    ///
+    /// Supported keys:
+    /// - `google_disable_bulk_delete`
+    /// - `disable_bulk_delete`
+    DisableBulkDelete,
+
     /// Client options
     Client(ClientConfigKey),
 }
@@ -215,6 +226,7 @@ impl AsRef<str> for GoogleConfigKey {
             Self::ApplicationCredentials => "google_application_credentials",
             Self::BearerToken => "google_bearer_token",
             Self::SkipSignature => "google_skip_signature",
+            Self::DisableBulkDelete => "google_disable_bulk_delete",
             Self::Client(key) => key.as_ref(),
         }
     }
@@ -237,6 +249,7 @@ impl FromStr for GoogleConfigKey {
             }
             "google_bearer_token" | "bearer_token" => Ok(Self::BearerToken),
             "google_skip_signature" | "skip_signature" => Ok(Self::SkipSignature),
+            "google_disable_bulk_delete" | "disable_bulk_delete" => Ok(Self::DisableBulkDelete),
             _ => match s.strip_prefix("google_").unwrap_or(s).parse() {
                 Ok(key) => Ok(Self::Client(key)),
                 Err(_) => Err(Error::UnknownConfigurationKey { key: s.into() }.into()),
@@ -260,6 +273,7 @@ impl Default for GoogleCloudStorageBuilder {
             bearer_token: None,
             crypto: None,
             skip_signature: Default::default(),
+            disable_bulk_delete: Default::default(),
             signing_credentials: None,
             http_connector: None,
         }
@@ -298,12 +312,11 @@ impl GoogleCloudStorageBuilder {
         }
 
         for (os_key, os_value) in std::env::vars_os() {
-            if let (Some(key), Some(value)) = (os_key.to_str(), os_value.to_str()) {
-                if key.starts_with("GOOGLE_") {
-                    if let Ok(config_key) = key.to_ascii_lowercase().parse() {
-                        builder = builder.with_config(config_key, value);
-                    }
-                }
+            if let (Some(key), Some(value)) = (os_key.to_str(), os_value.to_str())
+                && key.starts_with("GOOGLE_")
+                && let Ok(config_key) = key.to_ascii_lowercase().parse()
+            {
+                builder = builder.with_config(config_key, value);
             }
         }
 
@@ -343,6 +356,7 @@ impl GoogleCloudStorageBuilder {
             }
             GoogleConfigKey::BearerToken => self = self.with_bearer_token(value),
             GoogleConfigKey::SkipSignature => self.skip_signature.parse(value),
+            GoogleConfigKey::DisableBulkDelete => self.disable_bulk_delete.parse(value),
             GoogleConfigKey::Client(key) => {
                 self.client_options = self.client_options.with_config(key, value)
             }
@@ -370,6 +384,7 @@ impl GoogleCloudStorageBuilder {
             GoogleConfigKey::ApplicationCredentials => self.application_credentials_path.clone(),
             GoogleConfigKey::BearerToken => self.bearer_token.clone(),
             GoogleConfigKey::SkipSignature => Some(self.skip_signature.to_string()),
+            GoogleConfigKey::DisableBulkDelete => Some(self.disable_bulk_delete.to_string()),
             GoogleConfigKey::Client(key) => self.client_options.get_config_value(key),
         }
     }
@@ -483,6 +498,19 @@ impl GoogleCloudStorageBuilder {
     /// This can be useful when interacting with public GCS buckets that deny authorized requests.
     pub fn with_skip_signature(mut self, skip_signature: bool) -> Self {
         self.skip_signature = skip_signature.into();
+        self
+    }
+
+    /// If set to `true`, [`delete_stream`](crate::ObjectStore::delete_stream) will
+    /// issue one `DELETE` request per object instead of grouping up to 100 deletes
+    /// into a single [JSON API batch request] (`POST /batch/storage/v1`).
+    ///
+    /// Batching is more efficient when deleting many objects, but may not be
+    /// implemented by GCS-compatible services or proxies.
+    ///
+    /// [JSON API batch request]: https://cloud.google.com/storage/docs/batch
+    pub fn with_disable_bulk_delete(mut self, disable: bool) -> Self {
+        self.disable_bulk_delete = disable.into();
         self
     }
 
@@ -679,6 +707,7 @@ impl GoogleCloudStorageBuilder {
             retry_config: self.retry_config,
             client_options: self.client_options,
             skip_signature: self.skip_signature.get()?,
+            disable_bulk_delete: self.disable_bulk_delete.get()?,
         };
 
         let http_client = http.connect(&config.client_options)?;
@@ -891,6 +920,35 @@ mod tests {
                 .unwrap(),
             google_bearer_token
         );
+    }
+
+    #[test]
+    fn gcs_test_disable_bulk_delete() {
+        let builder = GoogleCloudStorageBuilder::new().with_bucket_name("bucket");
+        assert_eq!(
+            builder
+                .get_config_value(&GoogleConfigKey::DisableBulkDelete)
+                .unwrap(),
+            "false"
+        );
+        let gcs = builder.clone().with_bearer_token("t").build().unwrap();
+        assert!(!gcs.client.config().disable_bulk_delete);
+
+        for alias in ["google_disable_bulk_delete", "disable_bulk_delete"] {
+            let key: GoogleConfigKey = alias.parse().unwrap();
+            assert_eq!(key, GoogleConfigKey::DisableBulkDelete);
+            let builder = builder.clone().with_config(key, "true");
+            assert_eq!(builder.get_config_value(&key).unwrap(), "true");
+            let gcs = builder.with_bearer_token("t").build().unwrap();
+            assert!(gcs.client.config().disable_bulk_delete);
+        }
+
+        let gcs = builder
+            .with_disable_bulk_delete(true)
+            .with_bearer_token("t")
+            .build()
+            .unwrap();
+        assert!(gcs.client.config().disable_bulk_delete);
     }
 
     #[test]

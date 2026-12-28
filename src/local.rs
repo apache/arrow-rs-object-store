@@ -1411,10 +1411,10 @@ fn convert_entry(entry: DirEntry, location: Path) -> Result<Option<ObjectMeta>> 
     match entry.metadata() {
         Ok(metadata) => Ok(Some(convert_metadata(metadata, location))),
         Err(e) => {
-            if let Some(io_err) = e.io_error() {
-                if io_err.kind() == ErrorKind::NotFound {
-                    return Ok(None);
-                }
+            if let Some(io_err) = e.io_error()
+                && io_err.kind() == ErrorKind::NotFound
+            {
+                return Ok(None);
             }
             Err(Error::Metadata {
                 source: e.into(),
