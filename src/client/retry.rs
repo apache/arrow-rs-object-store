@@ -978,7 +978,7 @@ mod tests {
         while let Some(source) = err.source() {
             err = source;
             if let Some(http_err) = err.downcast_ref::<HttpError>() {
-                assert_eq!(http_err.kind(), HttpErrorKind::Request);
+                assert_eq!(http_err.kind(), HttpErrorKind::Interrupted);
                 found = true;
                 break;
             }
