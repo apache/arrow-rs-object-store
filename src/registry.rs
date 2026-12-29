@@ -17,9 +17,10 @@
 
 //! Map object URLs to [`ObjectStore`]
 
-use crate::path::{InvalidPart, Path, PathPart};
+use crate::path::Path;
 use crate::{ObjectStore, parse_url_opts};
 use parking_lot::RwLock;
+use percent_encoding::percent_decode_str;
 use std::collections::HashMap;
 use std::sync::Arc;
 use url::Url;
@@ -124,8 +125,8 @@ enum Error {
     #[error("ObjectStore not found")]
     NotFound,
 
-    #[error("Error parsing URL path segment")]
-    InvalidPart(#[from] InvalidPart),
+    #[error("Error parsing URL path")]
+    Path(#[from] crate::path::Error),
 }
 
 impl From<Error> for crate::Error {
@@ -243,7 +244,9 @@ impl ObjectStoreRegistry for DefaultObjectStoreRegistry {
         }
 
         if let Ok((store, path)) = parse_url_opts(to_resolve, std::env::vars()) {
-            let depth = num_segments(to_resolve.path()) - num_segments(path.as_ref());
+            // `path` is percent-decoded, so decode the URL path before comparing
+            let decoded = percent_decode_str(to_resolve.path()).decode_utf8_lossy();
+            let depth = num_segments(&decoded) - num_segments(path.as_ref());
 
             let mut map = self.map.write();
             let mut entry = map.entry(key.to_string()).or_default();
@@ -295,9 +298,8 @@ fn num_segments(s: &str) -> usize {
 
 /// Returns the path of `url` skipping the first `depth` segments
 fn path_suffix(url: &Url, depth: usize) -> Result<Path, Error> {
-    let segments = path_segments(url.path()).skip(depth);
-    let path = segments.map(PathPart::parse).collect::<Result<_, _>>()?;
-    Ok(path)
+    let segments: Vec<_> = path_segments(url.path()).skip(depth).collect();
+    Ok(Path::from_url_path(segments.join("/"))?)
 }
 
 #[cfg(test)]
@@ -401,6 +403,30 @@ mod tests {
         let (resolved, path) = registry.resolve(&to_resolve).unwrap();
         assert_eq!(path.as_ref(), "6/7");
         assert!(Arc::ptr_eq(&resolved, &custom_scheme));
+    }
+
+    #[test]
+    fn test_resolve_percent_encoded_path() {
+        let registry = DefaultObjectStoreRegistry::new();
+
+        // An encoded delimiter must not underflow when the store is lazily created
+        let url = Url::parse("memory:///a%2Fb").unwrap();
+        let (_, path) = registry.resolve(&url).unwrap();
+        assert_eq!(path, Path::from("a/b"));
+
+        // The path matches the one returned by `parse_url`, also once the store is cached
+        for url in ["memory:///my file", "memory:///caf%C3%A9/a%2Ab"] {
+            let url = Url::parse(url).unwrap();
+            let (_, path) = registry.resolve(&url).unwrap();
+            assert_eq!(path, crate::parse_url(&url).unwrap().1);
+        }
+
+        // As do paths relative to a registered prefix
+        let base = Url::parse("mock://bucket/my dir").unwrap();
+        registry.register(base, Arc::new(InMemory::new()));
+        let url = Url::parse("mock://bucket/my dir/my file").unwrap();
+        let (_, path) = registry.resolve(&url).unwrap();
+        assert_eq!(path.as_ref(), "my file");
     }
 
     #[test]
