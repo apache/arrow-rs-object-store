@@ -451,7 +451,7 @@ pub enum AmazonS3ConfigKey {
     /// single-object `DELETE /key` requests instead of the bulk `DeleteObjects`
     /// API (`POST /?delete`). Use this for S3-compatible providers that do not
     /// implement `DeleteObjects` (e.g. Alibaba Cloud OSS).
-    /// Without MD5 support, single-object delete is always used.
+    /// Without MD5 support, only S3 Express can use bulk delete.
     ///
     /// Supported keys:
     /// - `aws_disable_bulk_delete`
@@ -1125,7 +1125,7 @@ impl AmazonS3Builder {
     /// `true` restores the single-object delete behaviour that works against
     /// every S3-compatible provider, at the cost of throughput when deleting
     /// many objects via [`delete_stream`](crate::ObjectStore::delete_stream).
-    /// Single-object delete is always used without MD5 support.
+    /// Without MD5 support, only S3 Express can use bulk delete.
     pub fn with_disable_bulk_delete(mut self, disable: bool) -> Self {
         self.disable_bulk_delete = disable.into();
         self
