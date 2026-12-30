@@ -937,7 +937,9 @@ impl ListClient for Arc<GoogleCloudStorageClient> {
             .extensions(opts.extensions)
             .query(&query)
             .with_bearer_auth(credential.as_deref())
-            .send_retry(&self.config.retry_config)
+            .retryable(&self.config.retry_config)
+            .buffer_body(true)
+            .send()
             .await
             .map_err(|source| Error::ListRequest {
                 source,

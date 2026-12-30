@@ -1156,6 +1156,7 @@ impl ListClient for Arc<AzureClient> {
             .query(&query)
             .with_azure_authorization(self.crypto(), &credential, &self.config.account)?
             .retryable(&self.config.retry_config)
+            .buffer_body(true)
             .sensitive(sensitive)
             .send()
             .await

@@ -1045,7 +1045,9 @@ impl ListClient for Arc<S3Client> {
             .extensions(opts.extensions)
             .query(&query)
             .with_aws_sigv4(authorizer, None)?
-            .send_retry(&self.config.retry_config)
+            .retryable(&self.config.retry_config)
+            .buffer_body(true)
+            .send()
             .await
             .map_err(|source| Error::ListRequest {
                 source,

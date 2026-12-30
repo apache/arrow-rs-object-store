@@ -417,6 +417,17 @@ impl RetryableRequestBuilder {
         self
     }
 
+    /// Buffer the full 2xx response body inside the retry loop so interrupted
+    /// or timed-out body transfers are retried for idempotent requests.
+    ///
+    /// Intended for small buffered metadata responses such as listing XML/JSON,
+    /// not large streaming object reads.
+    #[allow(unused)]
+    pub(crate) fn buffer_body(mut self, buffer_body: bool) -> Self {
+        self.request.buffer_body = buffer_body;
+        self
+    }
+
     pub(crate) async fn send(mut self) -> Result<HttpResponse> {
         self.request.send(&mut self.context).await
     }
@@ -433,6 +444,7 @@ pub(crate) struct RetryableRequest {
     payload: Option<PutPayload>,
 
     retry_error_body: bool,
+    buffer_body: bool,
 }
 
 impl RetryableRequest {
@@ -452,6 +464,15 @@ impl RetryableRequest {
             retry_timeout: ctx.retry_timeout,
             inner: error,
         }))
+    }
+
+    fn should_retry_body_error(&self, http: &HttpRequest, e: &HttpError) -> bool {
+        let is_idempotent = self.idempotent.unwrap_or_else(|| http.method().is_safe());
+        is_idempotent
+            && matches!(
+                e.kind(),
+                HttpErrorKind::Timeout | HttpErrorKind::Interrupted
+            )
     }
 
     pub(crate) async fn send(self, ctx: &mut RetryContext) -> Result<HttpResponse> {
@@ -489,14 +510,53 @@ impl RetryableRequest {
                         // - https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
                         // - https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
                         // - https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
-                        if !self.retry_error_body {
+                        if !self.retry_error_body && !self.buffer_body {
                             return Ok(r);
                         }
 
                         let (parts, body) = r.into_parts();
+                        if !self.retry_error_body {
+                            match body.bytes().await {
+                                Ok(bytes) => {
+                                    return Ok(HttpResponse::from_parts(parts, bytes.into()));
+                                }
+                                Err(e) => {
+                                    if ctx.exhausted() || !self.should_retry_body_error(http, &e) {
+                                        return Err(self.err(RequestError::Http(e), ctx));
+                                    }
+                                    let sleep = ctx.backoff();
+                                    info!(
+                                        "Encountered response body error of kind {:?}, backing off for {} seconds, retry {} of {}: {}",
+                                        e.kind(),
+                                        sleep.as_secs_f32(),
+                                        ctx.retries,
+                                        ctx.max_retries,
+                                        e,
+                                    );
+                                    tokio::time::sleep(sleep).await;
+                                    continue;
+                                }
+                            }
+                        }
+
                         let body = match body.text().await {
                             Ok(body) => body,
-                            Err(e) => return Err(self.err(RequestError::Http(e), ctx)),
+                            Err(e) => {
+                                if ctx.exhausted() || !self.should_retry_body_error(http, &e) {
+                                    return Err(self.err(RequestError::Http(e), ctx));
+                                }
+                                let sleep = ctx.backoff();
+                                info!(
+                                    "Encountered response body error of kind {:?}, backing off for {} seconds, retry {} of {}: {}",
+                                    e.kind(),
+                                    sleep.as_secs_f32(),
+                                    ctx.retries,
+                                    ctx.max_retries,
+                                    e,
+                                );
+                                tokio::time::sleep(sleep).await;
+                                continue;
+                            }
                         };
 
                         match parse_xml_error_body(&body) {
@@ -626,6 +686,7 @@ impl RetryExt for HttpRequestBuilder {
             sensitive: false,
             retry_on_conflict: false,
             retry_error_body: false,
+            buffer_body: false,
         }
     }
 
@@ -1196,5 +1257,208 @@ mod tests {
         let _ = timeout(Duration::from_secs(1), handle)
             .await
             .expect("shutdown shouldn't hang");
+    }
+
+    #[tokio::test]
+    async fn test_buffer_body_and_retry_error_body_retry_rules() {
+        use crate::client::HttpResponseBody;
+        use bytes::Bytes;
+        use futures_util::stream;
+        use http_body_util::StreamBody;
+        use hyper::body::Frame;
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        #[derive(Debug)]
+        struct BodyFailService {
+            outcomes: Mutex<VecDeque<Result<&'static str, HttpErrorKind>>>,
+        }
+
+        #[async_trait]
+        impl HttpService for BodyFailService {
+            async fn call(&self, _req: HttpRequest) -> Result<HttpResponse, HttpError> {
+                let next = self.outcomes.lock().unwrap().pop_front().unwrap();
+                match next {
+                    Ok(text) => Ok(HttpResponse::new(text.to_string().into())),
+                    Err(kind) => {
+                        let s = stream::iter(vec![
+                            Ok(Frame::data(Bytes::from_static(b"<partial>"))),
+                            Err(HttpError::new(
+                                kind,
+                                std::io::Error::new(
+                                    std::io::ErrorKind::UnexpectedEof,
+                                    "truncated body",
+                                ),
+                            )),
+                        ]);
+                        Ok(HttpResponse::new(HttpResponseBody::new(StreamBody::new(s))))
+                    }
+                }
+            }
+        }
+
+        let retry = RetryConfig {
+            backoff: crate::BackoffConfig {
+                init_backoff: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(5),
+                base: 2.0,
+            },
+            max_retries: 2,
+            retry_timeout: Duration::from_secs(5),
+        };
+
+        // 1. Idempotent GET with buffer_body retries Interrupted and Timeout, then succeeds.
+        let svc = BodyFailService {
+            outcomes: Mutex::new(VecDeque::from([
+                Err(HttpErrorKind::Interrupted),
+                Err(HttpErrorKind::Timeout),
+                Ok("<complete/>"),
+            ])),
+        };
+        let client = HttpClient::new(svc);
+        let resp = client
+            .get("http://example.invalid/list")
+            .retryable(&retry)
+            .buffer_body(true)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.into_body().text().await.unwrap(), "<complete/>");
+
+        // 2. Decode errors on response body must NOT be retried.
+        let svc = BodyFailService {
+            outcomes: Mutex::new(VecDeque::from([
+                Err(HttpErrorKind::Decode),
+                Ok("<should-not-run/>"),
+            ])),
+        };
+        let client = HttpClient::new(svc);
+        let err = client
+            .get("http://example.invalid/list")
+            .retryable(&retry)
+            .buffer_body(true)
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(err.0.retries, 0);
+
+        // 3. Non-idempotent POST with buffer_body must NOT retry Interrupted body.
+        let svc = BodyFailService {
+            outcomes: Mutex::new(VecDeque::from([
+                Err(HttpErrorKind::Interrupted),
+                Ok("<should-not-run/>"),
+            ])),
+        };
+        let client = HttpClient::new(svc);
+        let err = client
+            .request(Method::POST, "http://example.invalid/mutate")
+            .retryable(&retry)
+            .buffer_body(true)
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(err.0.retries, 0);
+
+        // 4. Idempotent retry_error_body retries Interrupted body read and succeeds.
+        let svc = BodyFailService {
+            outcomes: Mutex::new(VecDeque::from([
+                Err(HttpErrorKind::Interrupted),
+                Ok("<CopyObjectResult/>"),
+            ])),
+        };
+        let client = HttpClient::new(svc);
+        let resp = client
+            .request(Method::PUT, "http://example.invalid/copy")
+            .retryable(&retry)
+            .idempotent(true)
+            .retry_error_body(true)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.into_body().text().await.unwrap(),
+            "<CopyObjectResult/>"
+        );
+
+        // 5. Non-idempotent retry_error_body must NOT retry Interrupted body read.
+        let svc = BodyFailService {
+            outcomes: Mutex::new(VecDeque::from([
+                Err(HttpErrorKind::Interrupted),
+                Ok("<should-not-run/>"),
+            ])),
+        };
+        let client = HttpClient::new(svc);
+        let err = client
+            .request(Method::PUT, "http://example.invalid/copy")
+            .retryable(&retry)
+            .idempotent(false)
+            .retry_error_body(true)
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(err.0.retries, 0);
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn test_buffer_body_retries_truncated_http_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let retry = RetryConfig {
+            backoff: crate::BackoffConfig {
+                init_backoff: Duration::from_millis(5),
+                max_backoff: Duration::from_millis(20),
+                base: 2.0,
+            },
+            max_retries: 2,
+            retry_timeout: Duration::from_secs(5),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/list", listener.local_addr().unwrap());
+
+        let handle = tokio::spawn(async move {
+            // Attempt 1: send 200 OK headers claiming 200 bytes, send partial body, then EOF.
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf).await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\n<Blobs><Blob>",
+                )
+                .await
+                .unwrap();
+            drop(stream);
+
+            // Attempt 2: send complete 200 OK body.
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut req_buf).await;
+            let body = b"<Blobs><Blob><Name>ok.parquet</Name></Blob></Blobs>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+        });
+
+        let client = HttpClient::new(reqwest::Client::new());
+        let resp = client
+            .get(&url)
+            .retryable(&retry)
+            .buffer_body(true)
+            .send()
+            .await
+            .expect("truncated 200 OK body should be retried for idempotent GET");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.into_body().text().await.unwrap(),
+            "<Blobs><Blob><Name>ok.parquet</Name></Blob></Blobs>"
+        );
+
+        timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("server should finish")
+            .unwrap();
     }
 }
