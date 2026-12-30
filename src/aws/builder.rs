@@ -33,6 +33,7 @@ use base64::prelude::BASE64_STANDARD;
 use http::header::{HeaderMap, HeaderValue};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -90,6 +91,9 @@ enum Error {
         header: &'static str,
         source: Box<dyn std::error::Error + Send + Sync + 'static>,
     },
+
+    #[error("Invalid SSE-KMS encryption context: {}", reason)]
+    InvalidEncryptionContext { reason: String },
 }
 
 impl From<Error> for crate::Error {
@@ -193,6 +197,8 @@ pub struct AmazonS3Builder {
     encryption_bucket_key_enabled: Option<ConfigValue<bool>>,
     /// base64-encoded 256-bit customer encryption key for SSE-C.
     encryption_customer_key_base64: Option<String>,
+    /// Additional encryption context for SSE-KMS or DSSE-KMS.
+    encryption_context: Option<ConfigValue<S3EncryptionContext>>,
     /// When set to true, charge requester for bucket operations
     request_payer: ConfigValue<RequesterPayer>,
     /// The [`HttpConnector`] to use
@@ -575,6 +581,9 @@ impl FromStr for AmazonS3ConfigKey {
             "aws_sse_customer_key_base64" | "sse_customer_key_base64" => Ok(Self::Encryption(
                 S3EncryptionConfigKey::CustomerEncryptionKey,
             )),
+            "aws_sse_encryption_context" | "sse_encryption_context" => {
+                Ok(Self::Encryption(S3EncryptionConfigKey::EncryptionContext))
+            }
             _ => match s.strip_prefix("aws_").unwrap_or(s).parse() {
                 Ok(key) => Ok(Self::Client(key)),
                 Err(_) => Err(Error::UnknownConfigurationKey { key: s.into() }.into()),
@@ -611,6 +620,7 @@ impl AmazonS3Builder {
     /// * `AWS_ALLOW_HTTP` -> set to "true" to permit HTTP connections without TLS
     /// * `AWS_USE_DUALSTACK_ENDPOINT` -> set to "true" to use dual-stack endpoints
     /// * `AWS_REQUEST_PAYER` -> set to "requester" or "true" to permit operations on requester-pays buckets.
+    /// * `AWS_SSE_ENCRYPTION_CONTEXT` -> non-empty JSON object of strings for SSE-KMS or DSSE-KMS on general purpose buckets.
     ///
     /// # Example
     /// ```
@@ -730,6 +740,9 @@ impl AmazonS3Builder {
                 S3EncryptionConfigKey::CustomerEncryptionKey => {
                     self.encryption_customer_key_base64 = Some(value.into())
                 }
+                S3EncryptionConfigKey::EncryptionContext => {
+                    self.encryption_context = Some(ConfigValue::Deferred(value.into()))
+                }
             },
         };
         self
@@ -801,6 +814,9 @@ impl AmazonS3Builder {
                     .map(ToString::to_string),
                 S3EncryptionConfigKey::CustomerEncryptionKey => {
                     self.encryption_customer_key_base64.clone()
+                }
+                S3EncryptionConfigKey::EncryptionContext => {
+                    self.encryption_context.as_ref().map(ToString::to_string)
                 }
             },
         }
@@ -1159,6 +1175,30 @@ impl AmazonS3Builder {
         self
     }
 
+    /// Set the additional KMS encryption context.
+    ///
+    /// This setting requires SSE-KMS or DSSE-KMS on a general purpose bucket.
+    /// An empty iterator clears the setting. Use only non-sensitive values because
+    /// AWS logs the context in plaintext.
+    ///
+    /// See the [Amazon S3 encryption context documentation].
+    ///
+    /// [Amazon S3 encryption context documentation]: https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingKMSEncryption.html#encryption-context
+    pub fn with_sse_kms_encryption_context<I, K, V>(mut self, context: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        let context: BTreeMap<String, String> = context
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        self.encryption_context =
+            (!context.is_empty()).then_some(ConfigValue::Parsed(S3EncryptionContext(context)));
+        self
+    }
+
     /// Set whether to enable bucket key for server side encryption. This overrides
     /// the bucket default setting for bucket keys.
     ///
@@ -1294,6 +1334,12 @@ impl AmazonS3Builder {
         let use_dualstack_endpoint = self.use_dualstack_endpoint.get()?;
         let (session_provider, zonal_endpoint) = match self.s3_express.get()? {
             true => {
+                if self.encryption_context.is_some() {
+                    return Err(Error::InvalidEncryptionContext {
+                        reason: "S3 Express directory buckets do not support an additional encryption context".into(),
+                    }
+                    .into());
+                }
                 let zone = parse_bucket_az(&bucket).ok_or_else(|| {
                     let bucket = bucket.clone();
                     Error::ZoneSuffix { bucket }
@@ -1353,7 +1399,15 @@ impl AmazonS3Builder {
                     .map(|val| val.get())
                     .transpose()?,
                 self.encryption_customer_key_base64,
+                self.encryption_context
+                    .map(|context| context.get())
+                    .transpose()?,
             )?
+        } else if self.encryption_context.is_some() {
+            return Err(Error::InvalidEncryptionContext {
+                reason: "an encryption context needs server-side encryption \"aws:kms\" or \"aws:kms:dsse\"".into(),
+            }
+            .into());
         } else {
             S3EncryptionHeaders::default()
         };
@@ -1493,6 +1547,18 @@ pub enum S3EncryptionConfigKey {
     /// - `aws_sse_customer_key_base64`
     /// - `sse_customer_key_base64`
     CustomerEncryptionKey,
+
+    /// The additional encryption context for SSE-KMS and DSSE-KMS on general purpose buckets.
+    ///
+    /// If set, [ServerSideEncryption](Self::ServerSideEncryption) must be "aws:kms" or "aws:kms:dsse".
+    /// The value must be a non-empty JSON object of string values. Use only non-sensitive values.
+    ///
+    /// Supported keys:
+    /// - `aws_sse_encryption_context`
+    /// - `sse_encryption_context`
+    ///
+    /// Example: `{"tenant":"t-1234"}`
+    EncryptionContext,
 }
 
 impl AsRef<str> for S3EncryptionConfigKey {
@@ -1502,6 +1568,7 @@ impl AsRef<str> for S3EncryptionConfigKey {
             Self::KmsKeyId => "aws_sse_kms_key_id",
             Self::BucketKeyEnabled => "aws_sse_bucket_key_enabled",
             Self::CustomerEncryptionKey => "aws_sse_customer_key_base64",
+            Self::EncryptionContext => "aws_sse_encryption_context",
         }
     }
 }
@@ -1543,6 +1610,32 @@ impl std::fmt::Display for S3EncryptionType {
     }
 }
 
+#[derive(Debug, Clone)]
+struct S3EncryptionContext(BTreeMap<String, String>);
+
+impl crate::config::Parse for S3EncryptionContext {
+    fn parse(value: &str) -> Result<Self> {
+        let context: BTreeMap<String, String> =
+            serde_json::from_str(value).map_err(|source| Error::InvalidEncryptionContext {
+                reason: format!("expected a JSON object of string values: {source}"),
+            })?;
+        if context.is_empty() {
+            return Err(Error::InvalidEncryptionContext {
+                reason: "the context is empty".into(),
+            }
+            .into());
+        }
+        Ok(Self(context))
+    }
+}
+
+impl std::fmt::Display for S3EncryptionContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let json = serde_json::to_string(&self.0).map_err(|_| std::fmt::Error)?;
+        f.write_str(&json)
+    }
+}
+
 /// A sequence of headers to be sent for write requests that specify server-side
 /// encryption.
 ///
@@ -1557,8 +1650,29 @@ impl S3EncryptionHeaders {
         encryption_kms_key_id: Option<String>,
         bucket_key_enabled: Option<bool>,
         encryption_customer_key_base64: Option<String>,
+        encryption_context: Option<S3EncryptionContext>,
     ) -> Result<Self> {
         let mut headers = HeaderMap::new();
+        if let Some(context) = encryption_context {
+            if !matches!(
+                encryption_type,
+                S3EncryptionType::SseKms | S3EncryptionType::DsseKms
+            ) {
+                return Err(Error::InvalidEncryptionContext {
+                    reason: format!(
+                        "an encryption context needs server-side encryption \"aws:kms\" or \"aws:kms:dsse\", not \"{encryption_type}\""
+                    ),
+                }
+                .into());
+            }
+            const CONTEXT_HEADER: &str = "x-amz-server-side-encryption-context";
+            let header = HeaderValue::try_from(BASE64_STANDARD.encode(context.to_string()))
+                .map_err(|source| Error::InvalidEncryptionHeader {
+                    header: CONTEXT_HEADER,
+                    source: Box::new(source),
+                })?;
+            headers.insert(CONTEXT_HEADER, header);
+        }
         match encryption_type {
             S3EncryptionType::S3 | S3EncryptionType::SseKms | S3EncryptionType::DsseKms => {
                 headers.insert(
@@ -2286,5 +2400,130 @@ mod tests {
             debug_str.contains("TokenCredentialProvider"),
             "expected TokenCredentialProvider but got: {debug_str}"
         );
+    }
+
+    fn context_header(s3: &crate::aws::AmazonS3) -> Option<String> {
+        let headers: HeaderMap = s3.client.config.encryption_headers.clone().into();
+        headers
+            .get("x-amz-server-side-encryption-context")
+            .map(|v| String::from_utf8(BASE64_STANDARD.decode(v.as_bytes()).unwrap()).unwrap())
+    }
+
+    #[test]
+    fn s3_sse_kms_encryption_context_header() {
+        let s3 = AmazonS3Builder::new()
+            .with_bucket_name("bucket")
+            .with_sse_kms_encryption("arn:aws:kms:us-east-1:111122223333:key/k-1")
+            .with_bucket_key(true)
+            .with_sse_kms_encryption_context([("tenant", "t-1"), ("app", "a-1")])
+            .build()
+            .unwrap();
+        let headers: HeaderMap = s3.client.config.encryption_headers.clone().into();
+        assert_eq!(headers["x-amz-server-side-encryption"], "aws:kms");
+        assert_eq!(
+            headers["x-amz-server-side-encryption-aws-kms-key-id"],
+            "arn:aws:kms:us-east-1:111122223333:key/k-1"
+        );
+        assert_eq!(
+            headers["x-amz-server-side-encryption-bucket-key-enabled"],
+            "true"
+        );
+        // Keys are sorted, so the header does not depend on the input order.
+        assert_eq!(
+            context_header(&s3).unwrap(),
+            r#"{"app":"a-1","tenant":"t-1"}"#
+        );
+    }
+
+    #[test]
+    fn s3_sse_kms_encryption_context_from_config() {
+        for (kind, key) in [
+            ("aws:kms", "aws_sse_encryption_context"),
+            ("aws:kms:dsse", "sse_encryption_context"),
+        ] {
+            let builder = AmazonS3Builder::new()
+                .with_bucket_name("bucket")
+                .with_config("aws_server_side_encryption".parse().unwrap(), kind)
+                .with_config("aws_sse_kms_key_id".parse().unwrap(), "k-1")
+                .with_config(key.parse().unwrap(), r#"{ "tenant": "t-1" }"#);
+            assert_eq!(
+                builder
+                    .get_config_value(&AmazonS3ConfigKey::Encryption(
+                        S3EncryptionConfigKey::EncryptionContext
+                    ))
+                    .unwrap(),
+                r#"{ "tenant": "t-1" }"#
+            );
+            let s3 = builder.build().unwrap();
+            assert_eq!(context_header(&s3).unwrap(), r#"{"tenant":"t-1"}"#);
+        }
+        assert_eq!(
+            S3EncryptionConfigKey::EncryptionContext.as_ref(),
+            "aws_sse_encryption_context"
+        );
+    }
+
+    #[test]
+    fn s3_sse_kms_encryption_context_is_refused_without_sse_kms() {
+        let context = r#"{"tenant":"t-1"}"#;
+        let key = "aws_sse_encryption_context".parse().unwrap();
+        let none = AmazonS3Builder::new()
+            .with_bucket_name("bucket")
+            .with_config(key, context);
+        let s3 = AmazonS3Builder::new()
+            .with_bucket_name("bucket")
+            .with_config("aws_server_side_encryption".parse().unwrap(), "AES256")
+            .with_config(key, context);
+        let sse_c = AmazonS3Builder::new()
+            .with_bucket_name("bucket")
+            .with_ssec_encryption("customer-key")
+            .with_config(key, context);
+        for builder in [none, s3, sse_c] {
+            let err = builder.build().unwrap_err().to_string();
+            assert!(err.contains("Invalid SSE-KMS encryption context"), "{err}");
+        }
+    }
+
+    #[test]
+    fn s3_sse_kms_encryption_context_is_refused_for_s3_express() {
+        let err = AmazonS3Builder::new()
+            .with_bucket_name("bucket--use1-az1--x-s3")
+            .with_s3_express(true)
+            .with_sse_kms_encryption("k-1")
+            .with_sse_kms_encryption_context([("tenant", "t-1")])
+            .build()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(
+                "S3 Express directory buckets do not support an additional encryption context"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn s3_sse_kms_encryption_context_must_be_a_json_object_of_strings() {
+        for context in ["not json", "[]", r#"{"n":1}"#, "{}"] {
+            let err = AmazonS3Builder::new()
+                .with_bucket_name("bucket")
+                .with_sse_kms_encryption("k-1")
+                .with_config("aws_sse_encryption_context".parse().unwrap(), context)
+                .build()
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("Invalid SSE-KMS encryption context"),
+                "{context}: {err}"
+            );
+        }
+        let s3 = AmazonS3Builder::new()
+            .with_bucket_name("bucket")
+            .with_sse_kms_encryption("k-1")
+            .with_sse_kms_encryption_context([("tenant", "t-1")])
+            .with_sse_kms_encryption_context(Vec::<(String, String)>::new())
+            .build()
+            .unwrap();
+        assert_eq!(context_header(&s3), None);
     }
 }
