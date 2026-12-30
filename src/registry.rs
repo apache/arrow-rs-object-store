@@ -387,7 +387,7 @@ mod tests {
     fn test_percent_encoded() {
         let cases = [
             ("memory:///my file", "my file"),
-            ("memory:///caf%C3%A9/a%2Ab", "café/a*b"),
+            ("memory:///%C3%A9/a%2Ab", "é/a*b"),
             ("memory:///a%2Fb", "a/b"),
             ("memory:///bar%252Efoo", "bar%2Efoo"),
         ];
