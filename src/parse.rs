@@ -103,24 +103,21 @@ impl ObjectStoreScheme {
     /// assert_eq!(path.as_ref(), "path/to/my/file");
     /// ```
     pub fn parse(url: &Url) -> Result<(Self, Path), Error> {
-        let strip_bucket = || Some(url.path().strip_prefix('/')?.split_once('/')?.1);
-
-        let (scheme, path) = match (url.scheme(), url.host_str()) {
-            ("file", None) => (Self::Local, url.path()),
-            ("memory", None) => (Self::Memory, url.path()),
-            ("s3" | "s3a", Some(_)) => (Self::AmazonS3, url.path()),
-            ("gs", Some(_)) => (Self::GoogleCloudStorage, url.path()),
-            ("az" | "adl" | "azure" | "abfs" | "abfss", Some(_)) => {
-                (Self::MicrosoftAzure, url.path())
-            }
-            ("http", Some(_)) => (Self::Http, url.path()),
+        // Whether the first part of the path is the bucket, and not part of the key
+        let (scheme, bucket_in_path) = match (url.scheme(), url.host_str()) {
+            ("file", None) => (Self::Local, false),
+            ("memory", None) => (Self::Memory, false),
+            ("s3" | "s3a", Some(_)) => (Self::AmazonS3, false),
+            ("gs", Some(_)) => (Self::GoogleCloudStorage, false),
+            ("az" | "adl" | "azure" | "abfs" | "abfss", Some(_)) => (Self::MicrosoftAzure, false),
+            ("http", Some(_)) => (Self::Http, false),
             ("https", Some(host)) => {
                 if host.ends_with("dfs.core.windows.net")
                     || host.ends_with("blob.core.windows.net")
                     || host.ends_with("dfs.fabric.microsoft.com")
                     || host.ends_with("blob.fabric.microsoft.com")
                 {
-                    (Self::MicrosoftAzure, strip_bucket().unwrap_or_default())
+                    (Self::MicrosoftAzure, true)
                 } else if host.ends_with("amazonaws.com") {
                     // Path-style URLs have `s3` as the first host label, matching
                     // `AmazonS3Builder::parse_url`, and the bucket is the first path
@@ -133,19 +130,25 @@ impl ObjectStoreScheme {
                     //   https://bucket.s3.us-east-1.amazonaws.com/path/to/key
                     //   https://s3bucket.s3.us-east-1.amazonaws.com/path/to/key
                     match host.starts_with("s3.") {
-                        true => (Self::AmazonS3, strip_bucket().unwrap_or_default()),
-                        false => (Self::AmazonS3, url.path()),
+                        true => (Self::AmazonS3, true),
+                        false => (Self::AmazonS3, false),
                     }
                 } else if host.ends_with("r2.cloudflarestorage.com") {
-                    (Self::AmazonS3, strip_bucket().unwrap_or_default())
+                    (Self::AmazonS3, true)
                 } else {
-                    (Self::Http, url.path())
+                    (Self::Http, false)
                 }
             }
             _ => return Err(Error::Unrecognised { url: url.clone() }),
         };
 
-        Ok((scheme, Path::from_url_path(path)?))
+        let path = Path::from_url_path(url.path())?;
+        let path = match bucket_in_path {
+            true => path.parts().skip(1).collect(),
+            false => path,
+        };
+
+        Ok((scheme, path))
     }
 }
 
@@ -411,6 +414,14 @@ mod tests {
             (
                 "https://account.blob.fabric.microsoft.com/container/path",
                 (ObjectStoreScheme::MicrosoftAzure, "path"),
+            ),
+            (
+                "https://s3.region.amazonaws.com/%62ucket/foo%20bar",
+                (ObjectStoreScheme::AmazonS3, "foo bar"),
+            ),
+            (
+                "https://s3.region.amazonaws.com/bucket%2Ffoo%2Fbar",
+                (ObjectStoreScheme::AmazonS3, "foo/bar"),
             ),
             // Regression: bucket names starting with "s3" must not cause virtual-hosted
             // URLs to lose the first object-key segment.

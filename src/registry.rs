@@ -17,7 +17,7 @@
 
 //! Map object URLs to [`ObjectStore`]
 
-use crate::path::{InvalidPart, Path, PathPart};
+use crate::path::{Path, PathPart};
 use crate::{ObjectStore, parse_url_opts};
 use parking_lot::RwLock;
 use std::collections::HashMap;
@@ -29,6 +29,8 @@ pub trait ObjectStoreRegistry: Send + Sync + std::fmt::Debug + 'static {
     /// Register a new store for the provided store URL
     ///
     /// If a store with the same URL existed before, it is replaced and returned
+    ///
+    /// The path of `url` is interpreted as described in [`resolve`](Self::resolve)
     fn register(&self, url: Url, store: Arc<dyn ObjectStore>) -> Option<Arc<dyn ObjectStore>>;
 
     /// Resolve an object URL
@@ -42,7 +44,13 @@ pub trait ObjectStoreRegistry: Send + Sync + std::fmt::Debug + 'static {
     /// If a store hasn't been registered, an [`ObjectStoreRegistry`] may lazily create
     /// one if the URL is understood
     ///
-    /// For example
+    /// # URL Encoding
+    ///
+    /// The URL path is percent-decoded, see [`Path::from_url_path`], and so
+    /// `s3://bucket/my%20file` refers to the object `my file`. Note that this
+    /// means `%2F` is equivalent to `/`.
+    ///
+    /// # Example
     ///
     /// ```
     /// # use std::sync::Arc;
@@ -123,9 +131,6 @@ pub trait ObjectStoreRegistry: Send + Sync + std::fmt::Debug + 'static {
 enum Error {
     #[error("ObjectStore not found")]
     NotFound,
-
-    #[error("Error parsing URL path segment")]
-    InvalidPart(#[from] InvalidPart),
 }
 
 impl From<Error> for crate::Error {
@@ -172,16 +177,16 @@ struct PathEntry {
 }
 
 impl PathEntry {
-    /// Lookup a store based on URL path
+    /// Lookup a store based on decoded URL path
     ///
     /// Returns the store and its path segment depth
-    fn lookup(&self, to_resolve: &Url) -> Option<(&Arc<dyn ObjectStore>, usize)> {
+    fn lookup(&self, path: &Path) -> Option<(&Arc<dyn ObjectStore>, usize)> {
         let mut current = self;
         let mut ret = self.store.as_ref().map(|store| (store, 0));
         let mut depth = 0;
         // Traverse the PathEntry tree to find the longest match
-        for segment in path_segments(to_resolve.path()) {
-            match current.children.get(segment) {
+        for segment in path.parts() {
+            match current.children.get(segment.as_ref()) {
                 Some(e) => {
                     current = e;
                     depth += 1;
@@ -197,14 +202,14 @@ impl PathEntry {
 
     /// Remove the store registered at the exact `segments` path under this
     /// entry, returning it. Child entries left empty are pruned.
-    fn remove(&mut self, segments: &[&str]) -> Option<Arc<dyn ObjectStore>> {
+    fn remove(&mut self, segments: &[PathPart<'_>]) -> Option<Arc<dyn ObjectStore>> {
         match segments.split_first() {
             None => self.store.take(),
             Some((head, rest)) => {
-                let child = self.children.get_mut(*head)?;
+                let child = self.children.get_mut(head.as_ref())?;
                 let removed = child.remove(rest);
                 if child.store.is_none() && child.children.is_empty() {
-                    self.children.remove(*head);
+                    self.children.remove(head.as_ref());
                 }
                 removed
             }
@@ -221,41 +226,44 @@ impl DefaultObjectStoreRegistry {
 
 impl ObjectStoreRegistry for DefaultObjectStoreRegistry {
     fn register(&self, url: Url, store: Arc<dyn ObjectStore>) -> Option<Arc<dyn ObjectStore>> {
+        let path = Path::from_url_path(url.path()).ok()?;
         let mut map = self.map.write();
         let key = url_key(&url);
         let mut entry = map.entry(key.to_string()).or_default();
 
-        for segment in path_segments(url.path()) {
-            entry = entry.children.entry(segment.to_string()).or_default();
+        for segment in path.parts() {
+            entry = entry
+                .children
+                .entry(segment.as_ref().to_string())
+                .or_default();
         }
         entry.store.replace(store)
     }
 
     fn resolve(&self, to_resolve: &Url) -> crate::Result<(Arc<dyn ObjectStore>, Path)> {
         let key = url_key(to_resolve);
-        {
-            let map = self.map.read();
-
-            if let Some((store, depth)) = map.get(key).and_then(|entry| entry.lookup(to_resolve)) {
-                let path = path_suffix(to_resolve, depth)?;
-                return Ok((Arc::clone(store), path));
-            }
+        let full = Path::from_url_path(to_resolve.path())?;
+        if let Some((store, depth)) = self.map.read().get(key).and_then(|x| x.lookup(&full)) {
+            let path = full.parts().skip(depth).collect();
+            return Ok((Arc::clone(store), path));
         }
 
         if let Ok((store, path)) = parse_url_opts(to_resolve, std::env::vars()) {
-            let depth = num_segments(to_resolve.path()) - num_segments(path.as_ref());
+            let depth = full.parts_count() - path.parts_count();
 
             let mut map = self.map.write();
             let mut entry = map.entry(key.to_string()).or_default();
-            for segment in path_segments(to_resolve.path()).take(depth) {
-                entry = entry.children.entry(segment.to_string()).or_default();
+            for segment in full.parts().take(depth) {
+                entry = entry
+                    .children
+                    .entry(segment.as_ref().to_string())
+                    .or_default();
             }
             let store = Arc::clone(match &entry.store {
                 None => entry.store.insert(Arc::from(store)),
                 Some(x) => x, // Racing creation - use existing
             });
 
-            let path = path_suffix(to_resolve, depth)?;
             return Ok((store, path));
         }
 
@@ -264,7 +272,8 @@ impl ObjectStoreRegistry for DefaultObjectStoreRegistry {
 
     fn deregister(&self, url: &Url) -> Option<Arc<dyn ObjectStore>> {
         let key = url_key(url);
-        let segments: Vec<&str> = path_segments(url.path()).collect();
+        let path = Path::from_url_path(url.path()).ok()?;
+        let segments: Vec<_> = path.parts().collect();
         let mut map = self.map.write();
         let entry = map.get_mut(key)?;
         let removed = entry.remove(&segments);
@@ -281,40 +290,11 @@ fn url_key(url: &Url) -> &str {
     &url[..url::Position::AfterPort]
 }
 
-/// Returns the non-empty segments of a path
-///
-/// Note: We don't use [`Url::path_segments`] as we only want non-empty paths
-fn path_segments(s: &str) -> impl Iterator<Item = &str> {
-    s.split('/').filter(|x| !x.is_empty())
-}
-
-/// Returns the number of non-empty path segments in a path
-fn num_segments(s: &str) -> usize {
-    path_segments(s).count()
-}
-
-/// Returns the path of `url` skipping the first `depth` segments
-fn path_suffix(url: &Url, depth: usize) -> Result<Path, Error> {
-    let segments = path_segments(url.path()).skip(depth);
-    let path = segments.map(PathPart::parse).collect::<Result<_, _>>()?;
-    Ok(path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::memory::InMemory;
     use crate::prefix::PrefixStore;
-
-    #[test]
-    fn test_num_segments() {
-        assert_eq!(num_segments(""), 0);
-        assert_eq!(num_segments("/"), 0);
-        assert_eq!(num_segments("/banana"), 1);
-        assert_eq!(num_segments("banana"), 1);
-        assert_eq!(num_segments("/banana/crumble"), 2);
-        assert_eq!(num_segments("banana/crumble"), 2);
-    }
 
     #[test]
     fn test_default_registry() {
@@ -401,6 +381,96 @@ mod tests {
         let (resolved, path) = registry.resolve(&to_resolve).unwrap();
         assert_eq!(path.as_ref(), "6/7");
         assert!(Arc::ptr_eq(&resolved, &custom_scheme));
+    }
+
+    #[test]
+    fn test_percent_encoded() {
+        let cases = [
+            ("memory:///my file", "my file"),
+            ("memory:///caf%C3%A9/a%2Ab", "café/a*b"),
+            ("memory:///a%2Fb", "a/b"),
+            ("memory:///bar%252Efoo", "bar%2Efoo"),
+        ];
+        for (url, expected) in cases {
+            let url = Url::parse(url).unwrap();
+            let registry = DefaultObjectStoreRegistry::new();
+            assert_eq!(crate::parse_url(&url).unwrap().1.as_ref(), expected);
+
+            // Lazily created, and then cached
+            let (created, path) = registry.resolve(&url).unwrap();
+            assert_eq!(path.as_ref(), expected);
+            let (cached, path) = registry.resolve(&url).unwrap();
+            assert_eq!(path.as_ref(), expected);
+            assert!(Arc::ptr_eq(&created, &cached));
+        }
+
+        // Relative to a registered prefix, regardless of how that prefix is encoded
+        let registry = DefaultObjectStoreRegistry::new();
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let base = Url::parse("mock://bucket/my dir/a%2Ab").unwrap();
+        registry.register(base, Arc::clone(&store));
+
+        let url = Url::parse("mock://bucket/my%20dir/a*b/my%2520file").unwrap();
+        let (resolved, path) = registry.resolve(&url).unwrap();
+        assert_eq!(path.as_ref(), "my%20file");
+        assert!(Arc::ptr_eq(&resolved, &store));
+
+        let base = Url::parse("mock://bucket/my%20dir/a*b").unwrap();
+        assert!(Arc::ptr_eq(&registry.deregister(&base).unwrap(), &store));
+    }
+
+    #[test]
+    fn test_invalid_path() {
+        let registry = DefaultObjectStoreRegistry::new();
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let base = Url::parse("mock://bucket/").unwrap();
+        registry.register(base.clone(), Arc::clone(&store));
+
+        for path in ["a//b", "a%2F%2Fb", "a%2F..%2Fb", "a%FFb", "a%0Ab"] {
+            let url = Url::parse(&format!("mock://bucket/{path}")).unwrap();
+            registry.resolve(&url).unwrap_err();
+
+            // Has no effect
+            assert!(registry.register(url.clone(), Arc::clone(&store)).is_none());
+            assert!(registry.deregister(&url).is_none());
+        }
+        assert!(Arc::ptr_eq(&registry.deregister(&base).unwrap(), &store));
+    }
+
+    #[test]
+    #[cfg(feature = "aws")]
+    fn test_path_style() {
+        let registry = DefaultObjectStoreRegistry::new();
+        let resolve = |path: &str| {
+            let url = format!("https://s3.us-east-1.amazonaws.com/{path}");
+            registry.resolve(&Url::parse(&url).unwrap())
+        };
+
+        // An empty bucket must not result in a store being cached for the entire host
+        resolve("/bucket1/a").unwrap_err();
+
+        // Nor must an encoded delimiter in the key
+        let (bucket1, path) = resolve("bucket1/a%2Fb").unwrap();
+        assert_eq!(path.as_ref(), "a/b");
+
+        let (bucket2, path) = resolve("bucket2/c").unwrap();
+        assert_eq!(path.as_ref(), "c");
+        assert!(!Arc::ptr_eq(&bucket1, &bucket2));
+
+        let (resolved, path) = resolve("bucket1/d").unwrap();
+        assert_eq!(path.as_ref(), "d");
+        assert!(Arc::ptr_eq(&resolved, &bucket1));
+
+        // Equivalent URLs resolve to the same store and path
+        for url in [
+            "%62ucket1/foo/bar",
+            "bucket1/foo/%62ar",
+            "bucket1%2Ffoo%2Fbar",
+        ] {
+            let (resolved, path) = resolve(url).unwrap();
+            assert_eq!(path.as_ref(), "foo/bar");
+            assert!(Arc::ptr_eq(&resolved, &bucket1));
+        }
     }
 
     #[test]
