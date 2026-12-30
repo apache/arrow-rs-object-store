@@ -24,7 +24,6 @@ use crate::path::{DELIMITER, Path};
 use crate::util::deserialize_rfc1123;
 use crate::{Attribute, Attributes, ClientOptions, GetOptions, ObjectMeta, PutPayload, Result};
 use async_trait::async_trait;
-use bytes::Buf;
 use chrono::{DateTime, Utc};
 use http::header::{
     CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH,
@@ -263,7 +262,7 @@ impl Client {
             Ok(result) => {
                 let (parts, body) = result.into_parts();
                 let body = body
-                    .bytes()
+                    .text()
                     .await
                     .map_err(|source| Error::Reqwest { source })?;
                 (body, parts.extensions)
@@ -292,7 +291,7 @@ impl Client {
             }
         };
 
-        let mut status: MultiStatus = quick_xml::de::from_reader(response.reader())
+        let mut status: MultiStatus = quick_xml::de::from_str(&response)
             .map_err(|source| Error::InvalidPropFind { source })?;
         status.extensions = extensions;
 

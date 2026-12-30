@@ -22,22 +22,23 @@ use crate::path::Path;
 use crate::{ListResult, ObjectMeta, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
-pub struct ListResponse {
-    #[serde(default)]
-    pub contents: Vec<ListContents>,
-    #[serde(default)]
-    pub common_prefixes: Vec<ListPrefix>,
+pub struct ListResponse<'a> {
+    #[serde(borrow, default)]
+    pub contents: Vec<ListContents<'a>>,
+    #[serde(borrow, default)]
+    pub common_prefixes: Vec<ListPrefix<'a>>,
     #[serde(default)]
     pub next_continuation_token: Option<String>,
 }
 
-impl TryFrom<ListResponse> for ListResult {
+impl TryFrom<ListResponse<'_>> for ListResult {
     type Error = crate::Error;
 
-    fn try_from(value: ListResponse) -> Result<Self> {
+    fn try_from(value: ListResponse<'_>) -> Result<Self> {
         let common_prefixes = value
             .common_prefixes
             .into_iter()
@@ -60,24 +61,26 @@ impl TryFrom<ListResponse> for ListResult {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
-pub struct ListPrefix {
-    pub prefix: String,
+pub struct ListPrefix<'a> {
+    #[serde(borrow)]
+    pub prefix: Cow<'a, str>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
-pub struct ListContents {
-    pub key: String,
+pub struct ListContents<'a> {
+    #[serde(borrow)]
+    pub key: Cow<'a, str>,
     pub size: u64,
     pub last_modified: DateTime<Utc>,
     #[serde(rename = "ETag")]
     pub e_tag: Option<String>,
 }
 
-impl TryFrom<ListContents> for ObjectMeta {
+impl TryFrom<ListContents<'_>> for ObjectMeta {
     type Error = crate::Error;
 
-    fn try_from(value: ListContents) -> Result<Self> {
+    fn try_from(value: ListContents<'_>) -> Result<Self> {
         Ok(Self {
             location: Path::parse(value.key)?,
             last_modified: value.last_modified,
