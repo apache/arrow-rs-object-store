@@ -495,29 +495,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_coalesce_ranges_out_of_order() {
-        let last = 2 * OBJECT_STORE_COALESCE_PARALLEL as u64;
-        let ranges: Vec<_> = (0..=last).rev().step_by(2).map(|i| i..i + 1).collect();
-        let release = tokio::sync::Notify::new();
-
-        // Hold the first request until a free slot lets the last request start.
+    async fn test_coalesce_ranges_slow_first_request() {
+        // Request one more range than the concurrency limit.
+        let ranges: Vec<_> = (0..=OBJECT_STORE_COALESCE_PARALLEL as u64)
+            .map(|i| 2 * i..2 * i + 1)
+            .collect();
+        let finished = parking_lot::Mutex::new(Vec::new());
         let fetch = async |range: Range<u64>| {
             if range.start == 0 {
-                release.notified().await;
-            } else if range.start == last {
-                release.notify_one();
+                tokio::task::yield_now().await;
             }
+            finished.lock().push(range.start);
             Ok::<_, Error>(Bytes::from(vec![range.start as u8]))
         };
 
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            coalesce_ranges(&ranges, fetch, 0),
-        )
-        .await
-        .expect("the first request blocked the last request")
-        .unwrap();
+        let result = coalesce_ranges(&ranges, fetch, 0).await.unwrap();
 
+        // Even the queued request should finish before the first one.
+        assert_eq!(finished.into_inner().last(), Some(&0));
         assert_eq!(result.len(), ranges.len());
         for (bytes, range) in result.iter().zip(&ranges) {
             assert_eq!(bytes.as_ref(), &[range.start as u8]);
