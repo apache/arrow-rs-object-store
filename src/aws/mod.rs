@@ -2057,4 +2057,72 @@ mod tests {
             "hyper IncompleteMessage not found in source chain: {err}"
         );
     }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn s3_list_retries_truncated_xml_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+
+        let xml_body = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">"#,
+            r#"<Name>test-bucket</Name><IsTruncated>false</IsTruncated>"#,
+            r#"<Contents><Key>dir/a.parquet</Key><LastModified>2026-01-01T12:00:00.000Z</LastModified>"#,
+            r#"<ETag>"etag1"</ETag><Size>123</Size></Contents>"#,
+            r#"</ListBucketResult>"#
+        );
+
+        let handle = tokio::spawn(async move {
+            // Attempt 1: send 200 OK headers with larger Content-Length, partial XML, then close.
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let partial = &xml_body.as_bytes()[..64];
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                xml_body.len()
+            );
+            stream.write_all(hdr.as_bytes()).await.unwrap();
+            stream.write_all(partial).await.unwrap();
+            drop(stream);
+
+            // Attempt 2: send complete 200 OK XML listing.
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut buf).await;
+            stream.write_all(hdr.as_bytes()).await.unwrap();
+            stream.write_all(xml_body.as_bytes()).await.unwrap();
+        });
+
+        let store = AmazonS3Builder::new()
+            .with_endpoint(endpoint)
+            .with_bucket_name("test-bucket")
+            .with_region("us-east-1")
+            .with_skip_signature(true)
+            .with_allow_http(true)
+            .with_retry(crate::RetryConfig {
+                backoff: crate::BackoffConfig {
+                    init_backoff: Duration::from_millis(5),
+                    max_backoff: Duration::from_millis(20),
+                    base: 2.0,
+                },
+                max_retries: 2,
+                retry_timeout: Duration::from_secs(5),
+            })
+            .build()
+            .unwrap();
+
+        let listed = store.list_with_delimiter(None).await.unwrap();
+        assert_eq!(listed.objects.len(), 1);
+        assert_eq!(listed.objects[0].location, Path::from("dir/a.parquet"));
+        assert_eq!(listed.objects[0].size, 123);
+
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("mock server should finish")
+            .unwrap();
+    }
 }

@@ -256,6 +256,7 @@ impl Client {
             .header("Depth", depth)
             .retryable(&self.retry_config)
             .idempotent(true)
+            .buffer_body(true)
             .send()
             .await;
 
