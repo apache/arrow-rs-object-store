@@ -931,7 +931,7 @@ impl AzureClient {
     ///
     /// Depending on the type of credential, this will either use the account key or a user delegation key.
     /// Since delegation keys are acquired ad-hoc, the signer allows for signing multiple urls with the same key.
-    pub(crate) async fn signer(&self, expires_in: Duration) -> Result<AzureSigner> {
+    pub(crate) async fn signer(self: &Arc<Self>, expires_in: Duration) -> Result<AzureSigner> {
         let credential = self.get_credential().await?;
         let signed_start = chrono::Utc::now();
         let signed_expiry = signed_start + expires_in;
@@ -971,14 +971,17 @@ impl AzureClient {
     /// remaining, so any SAS no longer than that is guaranteed to expire before
     /// its key. The (rare) longer-lived SAS get a dedicated key instead.
     async fn user_delegation_key(
-        &self,
+        self: &Arc<Self>,
         sas_start: DateTime<Utc>,
         sas_expiry: DateTime<Utc>,
         expires_in: Duration,
     ) -> Result<UserDelegationKey> {
         if expires_in <= DELEGATION_KEY_MIN_TTL {
             self.delegation_key_cache
-                .get_or_insert_with(|| self.get_delegation_key(DELEGATION_KEY_VALIDITY))
+                .get_or_insert_with(|| {
+                    let client = Arc::clone(self);
+                    async move { client.get_delegation_key(DELEGATION_KEY_VALIDITY).await }
+                })
                 .await
         } else {
             self.get_delegation_key_inner(&sas_start, &sas_expiry).await
@@ -1607,7 +1610,7 @@ mod tests {
     }
 
     #[cfg(feature = "reqwest")]
-    fn test_client(service: &str) -> AzureClient {
+    fn test_client(service: &str) -> Arc<AzureClient> {
         let credential_provider = Arc::new(StaticCredentialProvider::new(
             AzureCredential::BearerToken("static-token".to_string()),
         ));
@@ -1626,7 +1629,7 @@ mod tests {
             encryption_headers: Default::default(),
         };
 
-        AzureClient::new(config, HttpClient::new(Client::new()))
+        Arc::new(AzureClient::new(config, HttpClient::new(Client::new())))
     }
 
     fn delegation_key_response(expiry: DateTime<Utc>) -> String {
