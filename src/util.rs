@@ -23,7 +23,7 @@ use std::{
 
 use super::Result;
 use bytes::Bytes;
-use futures_util::{Stream, TryStreamExt, stream::StreamExt};
+use futures_util::{Stream, stream::StreamExt};
 
 #[cfg(any(feature = "azure-base", feature = "http-base"))]
 pub(crate) static RFC1123_FMT: &str = "%a, %d %h %Y %T GMT";
@@ -98,7 +98,7 @@ pub(crate) const OBJECT_STORE_COALESCE_PARALLEL: usize = 10;
 ///
 pub async fn coalesce_ranges<F, E, Fut>(
     ranges: &[Range<u64>],
-    fetch: F,
+    mut fetch: F,
     coalesce: u64,
 ) -> Result<Vec<Bytes>, E>
 where
@@ -108,11 +108,17 @@ where
 {
     let fetch_ranges = merge_ranges(ranges, coalesce);
 
-    let fetched: Vec<_> = futures_util::stream::iter(fetch_ranges.iter().cloned())
-        .map(fetch)
-        .buffered(OBJECT_STORE_COALESCE_PARALLEL)
-        .try_collect()
-        .await?;
+    let mut requests = futures_util::stream::iter(fetch_ranges.iter().cloned().enumerate())
+        .map(|(idx, range)| {
+            let request = fetch(range);
+            async move { (idx, request.await) }
+        })
+        .buffer_unordered(OBJECT_STORE_COALESCE_PARALLEL);
+
+    let mut fetched = vec![Bytes::new(); fetch_ranges.len()];
+    while let Some((idx, result)) = requests.next().await {
+        fetched[idx] = result?;
+    }
 
     Ok(ranges
         .iter()
@@ -486,6 +492,36 @@ mod tests {
 
         let fetches = do_fetch(vec![0..1, 6..7, 8..9, 10..14, 9..10], 4).await;
         assert_eq!(fetches, vec![0..1, 6..14]);
+    }
+
+    #[tokio::test]
+    async fn test_coalesce_ranges_out_of_order() {
+        let last = 2 * OBJECT_STORE_COALESCE_PARALLEL as u64;
+        let ranges: Vec<_> = (0..=last).rev().step_by(2).map(|i| i..i + 1).collect();
+        let release = tokio::sync::Notify::new();
+
+        // Hold the first request until a free slot lets the last request start.
+        let fetch = async |range: Range<u64>| {
+            if range.start == 0 {
+                release.notified().await;
+            } else if range.start == last {
+                release.notify_one();
+            }
+            Ok::<_, Error>(Bytes::from(vec![range.start as u8]))
+        };
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            coalesce_ranges(&ranges, fetch, 0),
+        )
+        .await
+        .expect("the first request blocked the last request")
+        .unwrap();
+
+        assert_eq!(result.len(), ranges.len());
+        for (bytes, range) in result.iter().zip(&ranges) {
+            assert_eq!(bytes.as_ref(), &[range.start as u8]);
+        }
     }
 
     #[tokio::test]
