@@ -130,12 +130,15 @@ pub(crate) fn header_meta(
                 .to_str()
                 .map_err(|source| Error::BadHeader { source })?;
 
-            DateTime::parse_from_rfc2822(last_modified)
-                .map_err(|source| Error::InvalidLastModified {
-                    last_modified: last_modified.into(),
-                    source,
-                })?
-                .with_timezone(&Utc)
+            match crate::util::parse_rfc1123_fast(last_modified) {
+                Some(dt) => dt,
+                None => DateTime::parse_from_rfc2822(last_modified)
+                    .map_err(|source| Error::InvalidLastModified {
+                        last_modified: last_modified.into(),
+                        source,
+                    })?
+                    .with_timezone(&Utc),
+            }
         }
         None if cfg.last_modified_required => return Err(Error::MissingLastModified),
         None => Utc.timestamp_nanos(0),
@@ -182,4 +185,51 @@ pub(crate) fn header_meta(
         size,
         e_tag,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::HeaderValue;
+
+    #[test]
+    fn test_header_meta_last_modified_fast_and_fallback() {
+        let cfg = HeaderConfig {
+            etag_required: false,
+            last_modified_required: true,
+            version_header: None,
+            user_defined_metadata_prefix: None,
+            stored_size_header: None,
+        };
+        let path = Path::from("test.bin");
+
+        // Canonical 29-byte RFC 1123 GMT header (fast path)
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("42"));
+        headers.insert(
+            LAST_MODIFIED,
+            HeaderValue::from_static("Thu, 01 Jan 2026 12:34:56 GMT"),
+        );
+        let meta = header_meta(&path, &headers, cfg).unwrap();
+        assert_eq!(
+            meta.last_modified,
+            Utc.with_ymd_and_hms(2026, 1, 1, 12, 34, 56).unwrap()
+        );
+
+        // Non-GMT RFC 2822 offset falls back to chrono cleanly
+        headers.insert(
+            LAST_MODIFIED,
+            HeaderValue::from_static("Thu, 01 Jan 2026 14:34:56 +0200"),
+        );
+        let meta_tz = header_meta(&path, &headers, cfg).unwrap();
+        assert_eq!(meta_tz.last_modified, meta.last_modified);
+
+        // Invalid weekday still returns Error::InvalidLastModified
+        headers.insert(
+            LAST_MODIFIED,
+            HeaderValue::from_static("Tue, 01 Jan 2026 12:34:56 GMT"),
+        );
+        let err = header_meta(&path, &headers, cfg).unwrap_err();
+        assert!(matches!(err, Error::InvalidLastModified { .. }));
+    }
 }

@@ -28,6 +28,80 @@ use futures_util::{Stream, TryStreamExt, stream::StreamExt};
 #[cfg(any(feature = "azure-base", feature = "http-base"))]
 pub(crate) static RFC1123_FMT: &str = "%a, %d %h %Y %T GMT";
 
+/// Fast fixed-offset parser for canonical 29-byte RFC 1123 GMT timestamps
+/// (`"Day, DD Mon YYYY HH:MM:SS GMT"`), returning `None` for any non-canonical
+/// or invalid input so callers can fall back to `chrono` for identical
+/// compatibility and error reporting.
+#[cfg(feature = "cloud-base")]
+pub(crate) fn parse_rfc1123_fast(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    use chrono::{Datelike, NaiveDate, NaiveTime, TimeZone, Utc, Weekday};
+
+    let b = s.as_bytes();
+    if b.len() != 29
+        || b[3] != b','
+        || b[4] != b' '
+        || b[7] != b' '
+        || b[11] != b' '
+        || b[16] != b' '
+        || b[19] != b':'
+        || b[22] != b':'
+        || &b[25..29] != b" GMT"
+    {
+        return None;
+    }
+
+    let weekday = match &b[0..3] {
+        b"Mon" => Weekday::Mon,
+        b"Tue" => Weekday::Tue,
+        b"Wed" => Weekday::Wed,
+        b"Thu" => Weekday::Thu,
+        b"Fri" => Weekday::Fri,
+        b"Sat" => Weekday::Sat,
+        b"Sun" => Weekday::Sun,
+        _ => return None,
+    };
+
+    let month = match &b[8..11] {
+        b"Jan" => 1,
+        b"Feb" => 2,
+        b"Mar" => 3,
+        b"Apr" => 4,
+        b"May" => 5,
+        b"Jun" => 6,
+        b"Jul" => 7,
+        b"Aug" => 8,
+        b"Sep" => 9,
+        b"Oct" => 10,
+        b"Nov" => 11,
+        b"Dec" => 12,
+        _ => return None,
+    };
+
+    let parse_2 = |hi: u8, lo: u8| -> Option<u32> {
+        let d0 = hi.checked_sub(b'0')?;
+        let d1 = lo.checked_sub(b'0')?;
+        if d0 > 9 || d1 > 9 {
+            return None;
+        }
+        Some(u32::from(d0) * 10 + u32::from(d1))
+    };
+
+    let day = parse_2(b[5], b[6])?;
+    let year_hi = parse_2(b[12], b[13])?;
+    let year_lo = parse_2(b[14], b[15])?;
+    let year = (year_hi * 100 + year_lo) as i32;
+    let hour = parse_2(b[17], b[18])?;
+    let min = parse_2(b[20], b[21])?;
+    let sec = parse_2(b[23], b[24])?;
+
+    let date = NaiveDate::from_ymd_opt(year, month, day)?;
+    if date.weekday() != weekday {
+        return None;
+    }
+    let time = NaiveTime::from_hms_opt(hour, min, sec)?;
+    Some(Utc.from_utc_datetime(&date.and_time(time)))
+}
+
 // deserialize dates according to rfc1123
 #[cfg(any(feature = "azure-base", feature = "http-base"))]
 pub(crate) fn deserialize_rfc1123<'de, D>(
@@ -36,10 +110,28 @@ pub(crate) fn deserialize_rfc1123<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    let s: String = serde::Deserialize::deserialize(deserializer)?;
-    let naive =
-        chrono::NaiveDateTime::parse_from_str(&s, RFC1123_FMT).map_err(serde::de::Error::custom)?;
-    Ok(chrono::TimeZone::from_utc_datetime(&chrono::Utc, &naive))
+    struct Rfc1123Visitor;
+
+    impl serde::de::Visitor<'_> for Rfc1123Visitor {
+        type Value = chrono::DateTime<chrono::Utc>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an RFC 1123 date-time string")
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            if let Some(dt) = parse_rfc1123_fast(v) {
+                return Ok(dt);
+            }
+            let naive = chrono::NaiveDateTime::parse_from_str(v, RFC1123_FMT).map_err(E::custom)?;
+            Ok(chrono::TimeZone::from_utc_datetime(&chrono::Utc, &naive))
+        }
+    }
+
+    deserializer.deserialize_str(Rfc1123Visitor)
 }
 
 /// Collect a stream into [`Bytes`] avoiding copying in the event of a single chunk
@@ -686,5 +778,108 @@ mod tests {
             matches!(err, Error::Generic { .. }),
             "non-UTF-8 header value should be rejected"
         );
+    }
+
+    #[cfg(feature = "cloud-base")]
+    #[test]
+    fn test_parse_rfc1123_fast_parity() {
+        use chrono::{NaiveDate, TimeZone, Utc};
+
+        // Cover every month, every weekday, leap years, and epoch/end-of-day boundaries.
+        let samples = [
+            (1970, 1, 1, 0, 0, 0),
+            (1999, 12, 31, 23, 59, 59),
+            (2000, 2, 29, 12, 34, 56),
+            (2024, 2, 29, 0, 0, 1),
+            (2026, 3, 15, 8, 9, 10),
+            (2026, 4, 1, 14, 0, 0),
+            (2026, 5, 22, 16, 45, 30),
+            (2026, 6, 30, 11, 22, 33),
+            (2026, 7, 4, 19, 5, 0),
+            (2026, 8, 19, 21, 59, 58),
+            (2026, 9, 7, 3, 14, 15),
+            (2026, 10, 31, 23, 0, 0),
+            (2026, 11, 11, 11, 11, 11),
+            (2026, 12, 25, 0, 0, 0),
+        ];
+
+        for (y, m, d, hh, mm, ss) in samples {
+            let expected = Utc.with_ymd_and_hms(y, m, d, hh, mm, ss).unwrap();
+            let formatted = expected.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+            assert_eq!(parse_rfc1123_fast(&formatted), Some(expected));
+            assert_eq!(
+                chrono::DateTime::parse_from_rfc2822(&formatted)
+                    .unwrap()
+                    .with_timezone(&Utc),
+                expected
+            );
+        }
+
+        // Sweep all 7 weekdays across consecutive days.
+        let base = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        for offset in 0..14 {
+            let date = base + chrono::Days::new(offset);
+            let expected = Utc.from_utc_datetime(&date.and_hms_opt(12, 0, 0).unwrap());
+            let formatted = expected.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+            assert_eq!(parse_rfc1123_fast(&formatted), Some(expected));
+        }
+
+        // Invalid or non-canonical inputs must return None so callers fall back to chrono.
+        let non_fast = [
+            "",
+            "Tue, 01 Jan 2026 00:00:00 GMT", // wrong weekday (2026-01-01 is Thu)
+            "Sat, 29 Feb 2025 00:00:00 GMT", // non-leap year Feb 29
+            "Thu, 32 Jan 2026 00:00:00 GMT", // invalid day
+            "Thu, 00 Jan 2026 00:00:00 GMT", // zero day
+            "Thu, 01 Foo 2026 00:00:00 GMT", // invalid month
+            "Xxx, 01 Jan 2026 00:00:00 GMT", // invalid weekday
+            "Thu, 01 Jan 2026 24:00:00 GMT", // invalid hour
+            "Thu, 01 Jan 2026 00:60:00 GMT", // invalid minute
+            "Thu, 01 Jan 2026 23:59:60 GMT", // leap second -> fallback
+            "Thu, 1 Jan 2026 00:00:00 GMT",  // single-digit day -> fallback
+            "thu, 01 jan 2026 00:00:00 GMT", // lowercase -> fallback
+            "Thu, 01 Jan 2026 00:00:00 +0000", // non-GMT offset -> fallback
+            "Thu, 01 Jan 2026 00:00:00 UTC", // non-GMT suffix -> fallback
+            "Thu, 01 Jan 2026 00:00:00 GMT ", // trailing space
+        ];
+        for s in non_fast {
+            assert_eq!(parse_rfc1123_fast(s), None, "expected None for {s:?}");
+        }
+    }
+
+    #[cfg(any(feature = "azure-base", feature = "http-base"))]
+    #[test]
+    fn test_deserialize_rfc1123_xml_and_fallback() {
+        use chrono::{DateTime, TimeZone, Utc};
+
+        #[derive(serde::Deserialize)]
+        struct Wrapper {
+            #[serde(deserialize_with = "deserialize_rfc1123", rename = "Last-Modified")]
+            last_modified: DateTime<Utc>,
+        }
+
+        // Canonical 29-byte RFC 1123 GMT timestamp via quick-xml (fast path)
+        let xml = "<Wrapper><Last-Modified>Thu, 01 Jan 2026 12:34:56 GMT</Last-Modified></Wrapper>";
+        let parsed: Wrapper = quick_xml::de::from_str(xml).unwrap();
+        assert_eq!(
+            parsed.last_modified,
+            Utc.with_ymd_and_hms(2026, 1, 1, 12, 34, 56).unwrap()
+        );
+
+        // Non-canonical single-digit day falls back to chrono identically
+        let xml_single =
+            "<Wrapper><Last-Modified>Thu, 1 Jan 2026 12:34:56 GMT</Last-Modified></Wrapper>";
+        let parsed_single: Wrapper = quick_xml::de::from_str(xml_single).unwrap();
+        assert_eq!(parsed_single.last_modified, parsed.last_modified);
+
+        // Mismatched weekday still fails just like chrono
+        let xml_bad_day =
+            "<Wrapper><Last-Modified>Tue, 01 Jan 2026 12:34:56 GMT</Last-Modified></Wrapper>";
+        assert!(quick_xml::de::from_str::<Wrapper>(xml_bad_day).is_err());
+
+        // Non-leap Feb 29 still fails
+        let xml_bad_date =
+            "<Wrapper><Last-Modified>Sat, 29 Feb 2025 00:00:00 GMT</Last-Modified></Wrapper>";
+        assert!(quick_xml::de::from_str::<Wrapper>(xml_bad_date).is_err());
     }
 }
