@@ -1585,6 +1585,67 @@ mod tests {
         }
     }
 
+    /// Reads the access control list of an object with `GetObjectAcl`
+    async fn get_object_acl(integration: &AmazonS3, path: &Path) -> String {
+        let response = integration
+            .client
+            .request(Method::GET, path)
+            .query(&[("acl", "")])
+            .idempotent(true)
+            .send()
+            .await
+            .unwrap();
+        response.into_body().text().await.unwrap()
+    }
+
+    /// Uploads objects with and without [`Attribute::Acl`] and checks the grants S3 applied
+    async fn canned_acl(integration: &AmazonS3) {
+        use crate::{Attribute, Attributes};
+
+        const ALL_USERS: &str = "http://acs.amazonaws.com/groups/global/AllUsers";
+        const AUTHENTICATED_USERS: &str =
+            "http://acs.amazonaws.com/groups/global/AuthenticatedUsers";
+
+        let public = Path::from("canned_acl/public-read");
+        let opts = Attributes::from_iter([(Attribute::Acl, "public-read")]).into();
+        match integration.put_opts(&public, "data".into(), opts).await {
+            Ok(_) => {}
+            // Buckets with S3 Object Ownership set to "bucket owner enforced" reject ACLs
+            Err(e) if e.to_string().contains("AccessControlListNotSupported") => {
+                eprintln!("Skipping canned ACL test: the bucket does not support ACLs");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        }
+
+        let authenticated = Path::from("canned_acl/authenticated-read");
+        let opts = Attributes::from_iter([(Attribute::Acl, "authenticated-read")]).into();
+        let mut upload = integration
+            .put_multipart_opts(&authenticated, opts)
+            .await
+            .unwrap();
+        upload.put_part("data".into()).await.unwrap();
+        upload.complete().await.unwrap();
+
+        let default = Path::from("canned_acl/default");
+        integration.put(&default, "data".into()).await.unwrap();
+
+        let acl = get_object_acl(integration, &public).await;
+        assert!(acl.contains(ALL_USERS), "{acl}");
+
+        let acl = get_object_acl(integration, &authenticated).await;
+        assert!(acl.contains(AUTHENTICATED_USERS), "{acl}");
+        assert!(!acl.contains(ALL_USERS), "{acl}");
+
+        let acl = get_object_acl(integration, &default).await;
+        assert!(!acl.contains(ALL_USERS), "{acl}");
+        assert!(!acl.contains(AUTHENTICATED_USERS), "{acl}");
+
+        for path in [&public, &authenticated, &default] {
+            integration.delete(path).await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn s3_test() {
         maybe_skip_integration!();
@@ -1616,8 +1677,9 @@ mod tests {
         list_paginated(&integration, &integration).await;
         response_extensions(&integration, true).await;
 
-        // Object tagging is not supported by S3 Express One Zone
+        // Object tagging and ACLs are not supported by S3 Express One Zone
         if config.session_provider.is_none() {
+            canned_acl(&integration).await;
             tagging(
                 Arc::new(AmazonS3 {
                     client: Arc::clone(&integration.client),
@@ -1907,5 +1969,92 @@ mod tests {
         // shutdown the io runtime and thread
         shutdown_tx.send(()).ok();
         thread_handle.join().expect("runtime thread panicked");
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn put_create_does_not_retry_on_incomplete_message() {
+        use http_body_util::BodyExt;
+
+        let mock = MockServer::new().await;
+        let push_eof = || {
+            mock.push_async_fn(|req| async move {
+                // Drain the request body before dropping the connection so the peer sees a clean
+                // FIN (hyper IncompleteMessage) rather than a TCP RST from unread socket bytes.
+                let _ = req.into_body().collect().await;
+                panic!("simulate EOF after commit before response");
+            });
+        };
+
+        let store = AmazonS3Builder::new()
+            .with_endpoint(mock.url())
+            .with_bucket_name("test-bucket")
+            .with_region("us-east-1")
+            .with_skip_signature(true)
+            .with_allow_http(true)
+            .with_conditional_put(S3ConditionalPut::ETagMatch)
+            .with_retry(crate::RetryConfig {
+                backoff: crate::BackoffConfig {
+                    init_backoff: Duration::from_millis(10),
+                    max_backoff: Duration::from_millis(50),
+                    base: 2.0,
+                },
+                max_retries: 2,
+                retry_timeout: Duration::from_secs(5),
+            })
+            .build()
+            .unwrap();
+
+        // Idempotent PutMode::Overwrite retries on IncompleteMessage EOF and succeeds.
+        push_eof();
+        mock.push_async_fn(|req| async move {
+            let _ = req.into_body().collect().await;
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(ETAG, "\"abc\"")
+                .body(String::new())
+                .unwrap()
+        });
+        let res = store
+            .put_opts(
+                &Path::from("overwrite.json"),
+                PutPayload::from_static(b"hello"),
+                PutOptions::from(PutMode::Overwrite),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.e_tag.as_deref(), Some("\"abc\""));
+
+        // Non-idempotent PutMode::Create must not retry on IncompleteMessage EOF.
+        push_eof();
+        mock.push(
+            Response::builder()
+                .status(StatusCode::PRECONDITION_FAILED)
+                .body(String::new())
+                .unwrap(),
+        );
+        let err = store
+            .put_opts(
+                &Path::from("commit.json"),
+                PutPayload::from_static(b"hello"),
+                PutOptions::from(PutMode::Create),
+            )
+            .await
+            .unwrap_err();
+        mock.shutdown().await;
+
+        assert!(
+            matches!(err, crate::Error::Generic { .. }),
+            "expected Error::Generic, got {err:?}"
+        );
+        let is_incomplete_message =
+            std::iter::successors(Some(&err as &dyn std::error::Error), |e| e.source()).any(|e| {
+                e.downcast_ref()
+                    .is_some_and(hyper::Error::is_incomplete_message)
+            });
+        assert!(
+            is_incomplete_message,
+            "hyper IncompleteMessage not found in source chain: {err}"
+        );
     }
 }

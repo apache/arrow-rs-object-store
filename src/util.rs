@@ -23,7 +23,7 @@ use std::{
 
 use super::Result;
 use bytes::Bytes;
-use futures_util::{Stream, TryStreamExt, stream::StreamExt};
+use futures_util::{Stream, stream::StreamExt};
 
 #[cfg(any(feature = "azure-base", feature = "http-base"))]
 pub(crate) static RFC1123_FMT: &str = "%a, %d %h %Y %T GMT";
@@ -111,11 +111,18 @@ where
 {
     let fetch_ranges = merge_ranges(ranges, coalesce);
 
-    let fetched: Vec<_> = futures_util::stream::iter(fetch_ranges.iter().cloned())
-        .map(&mut fetch)
-        .buffered(OBJECT_STORE_COALESCE_PARALLEL)
-        .try_collect()
-        .await?;
+    let mut requests = futures_util::stream::iter(fetch_ranges.iter().cloned().enumerate())
+        .map(|(idx, range)| {
+            let request = fetch(range);
+            async move { (idx, request.await) }
+        })
+        .buffer_unordered(OBJECT_STORE_COALESCE_PARALLEL);
+
+    let mut fetched = vec![Bytes::new(); fetch_ranges.len()];
+    while let Some((idx, result)) = requests.next().await {
+        fetched[idx] = result?;
+    }
+    drop(requests);
 
     let mut ret = Vec::with_capacity(ranges.len());
     for range in ranges {
@@ -519,6 +526,31 @@ mod tests {
                     "{err}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_coalesce_ranges_slow_first_request() {
+        // Request one more range than the concurrency limit.
+        let ranges: Vec<_> = (0..=OBJECT_STORE_COALESCE_PARALLEL as u64)
+            .map(|i| 2 * i..2 * i + 1)
+            .collect();
+        let finished = parking_lot::Mutex::new(Vec::new());
+        let fetch = async |range: Range<u64>| {
+            if range.start == 0 {
+                tokio::task::yield_now().await;
+            }
+            finished.lock().push(range.start);
+            Ok::<_, Error>(Bytes::from(vec![range.start as u8]))
+        };
+
+        let result = coalesce_ranges(&ranges, fetch, 0).await.unwrap();
+
+        // Even the queued request should finish before the first one.
+        assert_eq!(finished.into_inner().last(), Some(&0));
+        assert_eq!(result.len(), ranges.len());
+        for (bytes, range) in result.iter().zip(&ranges) {
+            assert_eq!(bytes.as_ref(), &[range.start as u8]);
         }
     }
 
