@@ -34,7 +34,7 @@ use crate::client::{
 };
 use crate::list::{PaginatedListOptions, PaginatedListResult};
 use crate::multipart::PartId;
-use crate::util::{GetRange, deserialize_rfc1123};
+use crate::util::{GetRange, parse_rfc1123};
 use crate::{
     Attribute, Attributes, ClientOptions, GetOptions, ListResult, ObjectMeta, Path, PutMode,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, Result, RetryConfig, TagSet,
@@ -50,6 +50,7 @@ use http::{
 };
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1171,24 +1172,7 @@ impl ListClient for Arc<AzureClient> {
             .await
             .map_err(|source| Error::ListResponseBody { source })?;
 
-        let mut response: ListResultInternal = quick_xml::de::from_reader(response.reader())
-            .map_err(|source| Error::InvalidListResponse { source })?;
-
-        let token = response.next_marker.take().filter(|x| !x.is_empty());
-
-        // Azure's startFrom is inclusive, so when an offset is provided, we need to filter out
-        // the offset item itself to match the exclusive semantics expected by ObjectStore::list_with_offset.
-        // Since Azure returns items in lexicographic order and startFrom is inclusive, the first item
-        // (if any) will be exactly == offset (if it exists), or > offset (if it doesn't exist).
-        // So we can efficiently remove just the first item if it equals the offset.
-        if let Some(offset) = &opts.offset
-            && let Some(first) = response.blobs.blobs.first()
-            && first.name == *offset
-        {
-            response.blobs.blobs.remove(0);
-        }
-
-        let mut result = to_list_result(response, prefix)?;
+        let (mut result, token) = parse_list_blobs_xml(&response, prefix, opts.offset.as_deref())?;
         result.extensions = parts.extensions;
 
         Ok(PaginatedListResult {
@@ -1198,110 +1182,313 @@ impl ListClient for Arc<AzureClient> {
     }
 }
 
-/// Raw / internal response from list requests
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct ListResultInternal {
-    pub prefix: Option<String>,
-    pub max_results: Option<u32>,
-    pub delimiter: Option<String>,
-    pub next_marker: Option<String>,
-    pub blobs: Blobs,
-}
+/// Parses an Azure Blob Storage `List Blobs` XML response directly into a [`ListResult`]
+/// and optional `NextMarker` using a single-pass streaming [`quick_xml::Reader`], avoiding
+/// intermediate `serde` allocations and ignoring unused `<Properties>` / `<Metadata>` tags.
+fn parse_list_blobs_xml(
+    bytes: &[u8],
+    prefix: Option<&str>,
+    offset: Option<&str>,
+) -> Result<(ListResult, Option<String>)> {
+    use quick_xml::Reader;
+    use quick_xml::de::DeError;
+    use quick_xml::events::Event;
 
-fn to_list_result(value: ListResultInternal, prefix: Option<&str>) -> Result<ListResult> {
-    let prefix = prefix.unwrap_or_default();
-    let common_prefixes = value
-        .blobs
-        .blob_prefix
-        .into_iter()
-        .map(|x| Ok(Path::parse(x.name)?))
-        .collect::<Result<_>>()?;
-
-    let objects = value
-        .blobs
-        .blobs
-        .into_iter()
-        // Note: Filters out directories from list results when hierarchical namespaces are
-        // enabled. When we want directories, its always via the BlobPrefix mechanics,
-        // and during lists we state that prefixes are evaluated on path segment basis.
-        .filter(|blob| {
-            !matches!(blob.properties.resource_type.as_ref(), Some(typ) if typ == "directory")
-                && blob.name.len() > prefix.len()
-        })
-        .map(ObjectMeta::try_from)
-        .collect::<Result<_>>()?;
-
-    Ok(ListResult {
-        common_prefixes,
-        objects,
-        extensions: Default::default(),
-    })
-}
-
-/// Collection of blobs and potentially shared prefixes returned from list requests.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct Blobs {
-    #[serde(default)]
-    pub blob_prefix: Vec<BlobPrefix>,
-    #[serde(rename = "Blob", default)]
-    pub blobs: Vec<Blob>,
-}
-
-/// Common prefix in list blobs response
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct BlobPrefix {
-    pub name: String,
-}
-
-/// Details for a specific blob
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct Blob {
-    pub name: String,
-    pub version_id: Option<String>,
-    pub is_current_version: Option<bool>,
-    pub deleted: Option<bool>,
-    pub properties: BlobProperties,
-    pub metadata: Option<HashMap<String, String>>,
-}
-
-impl TryFrom<Blob> for ObjectMeta {
-    type Error = crate::Error;
-
-    fn try_from(value: Blob) -> Result<Self> {
-        Ok(Self {
-            location: Path::parse(value.name)?,
-            last_modified: value.properties.last_modified,
-            size: value.properties.content_length,
-            e_tag: value.properties.e_tag,
-            version: None, // For consistency with S3 and GCP which don't include this
-        })
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ActiveField {
+        None,
+        NextMarker,
+        BlobName,
+        BlobPrefixName,
+        LastModified,
+        ContentLength,
+        Etag,
+        ResourceType,
     }
-}
 
-/// Properties associated with individual blobs. The actual list
-/// of returned properties is much more exhaustive, but we limit
-/// the parsed fields to the ones relevant in this crate.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct BlobProperties {
-    #[serde(deserialize_with = "deserialize_rfc1123", rename = "Last-Modified")]
-    pub last_modified: DateTime<Utc>,
-    #[serde(rename = "Content-Length")]
-    pub content_length: u64,
-    #[serde(rename = "Content-Type")]
-    pub content_type: String,
-    #[serde(rename = "Content-Encoding")]
-    pub content_encoding: Option<String>,
-    #[serde(rename = "Content-Language")]
-    pub content_language: Option<String>,
-    #[serde(rename = "Etag")]
-    pub e_tag: Option<String>,
-    #[serde(rename = "ResourceType")]
-    pub resource_type: Option<String>,
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BlobsItem {
+        None,
+        Blob,
+        BlobPrefix,
+    }
+
+    let xml_err = |msg: &str| {
+        crate::Error::from(Error::InvalidListResponse {
+            source: DeError::Custom(msg.to_string()),
+        })
+    };
+
+    let xml = std::str::from_utf8(bytes).map_err(|e| {
+        crate::Error::from(Error::InvalidListResponse {
+            source: DeError::Custom(e.to_string()),
+        })
+    })?;
+    let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+
+    let prefix_len = prefix.unwrap_or_default().len();
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+
+    let mut common_prefixes = Vec::new();
+    let mut objects = Vec::new();
+    let mut next_marker: Option<String> = None;
+
+    let mut depth: usize = 0;
+    let mut saw_root = false;
+    let mut saw_blobs = false;
+    let mut in_blobs = false;
+    let mut item = BlobsItem::None;
+    let mut in_properties = false;
+    let mut field = ActiveField::None;
+    let mut first_blob_seen = false;
+
+    // Reusable scratch buffers across all blobs in the page.
+    let mut text_buf = String::with_capacity(128);
+    let mut blob_name: Option<String> = None;
+    let mut blob_last_modified: Option<DateTime<Utc>> = None;
+    let mut blob_content_length: Option<u64> = None;
+    let mut blob_e_tag: Option<String> = None;
+    let mut blob_is_directory = false;
+    let mut prefix_name: Option<String> = None;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                depth += 1;
+                let tag = e.name();
+                match (depth, in_blobs, item, in_properties) {
+                    (1, _, _, _) => {
+                        if tag.as_ref() != "EnumerationResults" {
+                            return Err(xml_err("expected EnumerationResults root element"));
+                        }
+                        saw_root = true;
+                    }
+                    (2, _, _, _) if saw_root => match tag.as_ref() {
+                        "Blobs" => {
+                            saw_blobs = true;
+                            in_blobs = true;
+                        }
+                        "NextMarker" => {
+                            text_buf.clear();
+                            field = ActiveField::NextMarker;
+                        }
+                        _ => {}
+                    },
+                    (3, true, _, _) => match tag.as_ref() {
+                        "Blob" => {
+                            item = BlobsItem::Blob;
+                            in_properties = false;
+                            blob_name = None;
+                            blob_last_modified = None;
+                            blob_content_length = None;
+                            blob_e_tag = None;
+                            blob_is_directory = false;
+                        }
+                        "BlobPrefix" => {
+                            item = BlobsItem::BlobPrefix;
+                            prefix_name = None;
+                        }
+                        _ => {}
+                    },
+                    (4, true, BlobsItem::Blob, _) => match tag.as_ref() {
+                        "Name" => {
+                            text_buf.clear();
+                            field = ActiveField::BlobName;
+                        }
+                        "Properties" => {
+                            in_properties = true;
+                        }
+                        _ => {}
+                    },
+                    (4, true, BlobsItem::BlobPrefix, _) if tag.as_ref() == "Name" => {
+                        text_buf.clear();
+                        field = ActiveField::BlobPrefixName;
+                    }
+                    (5, true, BlobsItem::Blob, true) => match tag.as_ref() {
+                        "Last-Modified" => {
+                            text_buf.clear();
+                            field = ActiveField::LastModified;
+                        }
+                        "Content-Length" => {
+                            text_buf.clear();
+                            field = ActiveField::ContentLength;
+                        }
+                        "Etag" => {
+                            text_buf.clear();
+                            field = ActiveField::Etag;
+                        }
+                        "ResourceType" => {
+                            text_buf.clear();
+                            field = ActiveField::ResourceType;
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let tag = e.name();
+                if depth == 0 && tag.as_ref() == "EnumerationResults" {
+                    saw_root = true;
+                } else if depth == 1 && saw_root && tag.as_ref() == "Blobs" {
+                    saw_blobs = true;
+                }
+            }
+            Ok(Event::Text(e)) => {
+                if field != ActiveField::None {
+                    text_buf.push_str(e.as_ref());
+                }
+            }
+            Ok(Event::CData(e)) => {
+                if field != ActiveField::None {
+                    text_buf.push_str(e.as_ref());
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                if field != ActiveField::None {
+                    let raw: &str = e.as_ref();
+                    if let Some(resolved) = quick_xml::escape::resolve_xml_entity(raw) {
+                        text_buf.push_str(resolved);
+                    } else if let Some(ch) = e.resolve_char_ref().map_err(|err| {
+                        crate::Error::from(Error::InvalidListResponse {
+                            source: DeError::from(err),
+                        })
+                    })? {
+                        text_buf.push(ch);
+                    } else {
+                        return Err(xml_err(&format!("unknown XML entity `&{raw};`")));
+                    }
+                }
+            }
+            Ok(Event::End(_)) => {
+                match field {
+                    ActiveField::None => {}
+                    ActiveField::NextMarker => {
+                        if !text_buf.is_empty() {
+                            next_marker = Some(text_buf.clone());
+                        }
+                        field = ActiveField::None;
+                    }
+                    ActiveField::BlobName => {
+                        blob_name = Some(text_buf.clone());
+                        field = ActiveField::None;
+                    }
+                    ActiveField::BlobPrefixName => {
+                        prefix_name = Some(text_buf.clone());
+                        field = ActiveField::None;
+                    }
+                    ActiveField::LastModified => {
+                        let dt = parse_rfc1123(text_buf.trim()).map_err(|err| {
+                            crate::Error::from(Error::InvalidListResponse {
+                                source: DeError::Custom(err.to_string()),
+                            })
+                        })?;
+                        blob_last_modified = Some(dt);
+                        field = ActiveField::None;
+                    }
+                    ActiveField::ContentLength => {
+                        let len = text_buf.trim().parse::<u64>().map_err(|err| {
+                            crate::Error::from(Error::InvalidListResponse {
+                                source: DeError::Custom(err.to_string()),
+                            })
+                        })?;
+                        blob_content_length = Some(len);
+                        field = ActiveField::None;
+                    }
+                    ActiveField::Etag => {
+                        blob_e_tag = Some(text_buf.clone());
+                        field = ActiveField::None;
+                    }
+                    ActiveField::ResourceType => {
+                        if text_buf == "directory" {
+                            blob_is_directory = true;
+                        }
+                        field = ActiveField::None;
+                    }
+                }
+
+                match depth {
+                    4 if in_blobs && item == BlobsItem::Blob && in_properties => {
+                        in_properties = false;
+                    }
+                    3 if in_blobs => {
+                        match item {
+                            BlobsItem::Blob => {
+                                let name = blob_name
+                                    .take()
+                                    .ok_or_else(|| xml_err("missing Blob <Name>"))?;
+                                let last_modified = blob_last_modified
+                                    .take()
+                                    .ok_or_else(|| xml_err("missing Blob <Last-Modified>"))?;
+                                let content_length = blob_content_length
+                                    .take()
+                                    .ok_or_else(|| xml_err("missing Blob <Content-Length>"))?;
+                                let e_tag = blob_e_tag.take();
+                                let is_dir = blob_is_directory;
+
+                                // Azure's startFrom is inclusive, so skip the first blob if it
+                                // equals the requested offset to preserve exclusive semantics.
+                                let skip_offset = if !first_blob_seen {
+                                    first_blob_seen = true;
+                                    offset.is_some_and(|off| name == off)
+                                } else {
+                                    false
+                                };
+
+                                // Filter out HNS directory stubs and entries not strictly below
+                                // the requested prefix (matches previous to_list_result filter).
+                                if !skip_offset && !is_dir && name.len() > prefix_len {
+                                    objects.push(ObjectMeta {
+                                        location: Path::parse(name)?,
+                                        last_modified,
+                                        size: content_length,
+                                        e_tag,
+                                        version: None,
+                                    });
+                                }
+                            }
+                            BlobsItem::BlobPrefix => {
+                                let name = prefix_name
+                                    .take()
+                                    .ok_or_else(|| xml_err("missing BlobPrefix <Name>"))?;
+                                common_prefixes.push(Path::parse(name)?);
+                            }
+                            BlobsItem::None => {}
+                        }
+                        item = BlobsItem::None;
+                    }
+                    2 if in_blobs => {
+                        in_blobs = false;
+                    }
+                    _ => {}
+                }
+
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(err) => {
+                return Err(Error::InvalidListResponse {
+                    source: DeError::from(err),
+                }
+                .into());
+            }
+        }
+    }
+
+    if !saw_root || !saw_blobs {
+        return Err(xml_err("incomplete EnumerationResults response"));
+    }
+
+    Ok((
+        ListResult {
+            common_prefixes,
+            objects,
+            extensions: Default::default(),
+        },
+        next_marker.filter(|x| !x.is_empty()),
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1475,7 +1662,9 @@ mod tests {
     <NextMarker />
 </EnumerationResults>";
 
-        let _list_blobs_response_internal: ListResultInternal = quick_xml::de::from_str(S).unwrap();
+        let (result, token) = parse_list_blobs_xml(S.as_bytes(), None, None).unwrap();
+        assert_eq!(result.objects.len(), 3);
+        assert_eq!(token, None);
     }
 
     #[test]
@@ -1545,7 +1734,93 @@ mod tests {
     <NextMarker/>
 </EnumerationResults>";
 
-        let _list_blobs_response_internal: ListResultInternal = quick_xml::de::from_str(S).unwrap();
+        let (result, token) = parse_list_blobs_xml(S.as_bytes(), None, None).unwrap();
+        assert_eq!(result.objects.len(), 3);
+        assert_eq!(result.objects[0].location, Path::from("blob0.txt"));
+        assert_eq!(result.objects[0].size, 8);
+        assert_eq!(
+            result.objects[0].e_tag.as_deref(),
+            Some("0x228281B5D517B20")
+        );
+        assert_eq!(token, None);
+    }
+
+    #[test]
+    fn parse_list_blobs_xml_edge_cases() {
+        const S: &str = "\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?>
+<EnumerationResults>
+  <Blobs>
+    <Blob>
+      <Name>dir/offset.txt</Name>
+      <Properties>
+        <Last-Modified>Thu, 01 Jan 2026 00:00:00 GMT</Last-Modified>
+        <Content-Length>1</Content-Length>
+        <Etag>\"e0\"</Etag>
+      </Properties>
+    </Blob>
+    <Blob>
+      <Name>dir/sub</Name>
+      <Properties>
+        <Last-Modified>Thu, 01 Jan 2026 00:00:00 GMT</Last-Modified>
+        <Content-Length>0</Content-Length>
+        <ResourceType>directory</ResourceType>
+      </Properties>
+    </Blob>
+    <Blob>
+      <Name>dir/a&amp;b&#39;c.parquet</Name>
+      <Metadata><Name>ignored_nested_name</Name></Metadata>
+      <Properties>
+        <Last-Modified>Thu, 01 Jan 2026 12:34:56 GMT</Last-Modified>
+        <Content-Length>4096</Content-Length>
+        <Etag><![CDATA[\"etag&1\"]]></Etag>
+      </Properties>
+    </Blob>
+    <BlobPrefix><Name>dir/nested/</Name></BlobPrefix>
+  </Blobs>
+  <NextMarker>tok&amp;2</NextMarker>
+</EnumerationResults>";
+
+        let (result, token) =
+            parse_list_blobs_xml(S.as_bytes(), Some("dir"), Some("dir/offset.txt")).unwrap();
+        assert_eq!(token.as_deref(), Some("tok&2"));
+        assert_eq!(result.common_prefixes, vec![Path::from("dir/nested")]);
+        assert_eq!(result.objects.len(), 1);
+        assert_eq!(result.objects[0].location, Path::from("dir/a&b'c.parquet"));
+        assert_eq!(result.objects[0].size, 4096);
+        assert_eq!(result.objects[0].e_tag.as_deref(), Some("\"etag&1\""));
+
+        // Empty <Blobs /> is valid
+        let (empty, tok) = parse_list_blobs_xml(
+            b"<EnumerationResults><Blobs /><NextMarker /></EnumerationResults>",
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(empty.objects.is_empty());
+        assert!(empty.common_prefixes.is_empty());
+        assert_eq!(tok, None);
+
+        // Malformed / missing required fields fail
+        assert!(parse_list_blobs_xml(b"<WrongRoot><Blobs/></WrongRoot>", None, None).is_err());
+        assert!(
+            parse_list_blobs_xml(b"<EnumerationResults></EnumerationResults>", None, None).is_err()
+        );
+        assert!(
+            parse_list_blobs_xml(
+                b"<EnumerationResults><Blobs><Blob><Name>a</Name><Properties><Content-Length>1</Content-Length></Properties></Blob></Blobs></EnumerationResults>",
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            parse_list_blobs_xml(
+                b"<EnumerationResults><Blobs><Blob><Name>a</Name><Properties></Blob></Blobs></EnumerationResults>",
+                None,
+                None,
+            )
+            .is_err()
+        );
     }
 
     #[test]

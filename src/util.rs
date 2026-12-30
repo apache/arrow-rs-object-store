@@ -102,8 +102,17 @@ pub(crate) fn parse_rfc1123_fast(s: &str) -> Option<chrono::DateTime<chrono::Utc
     Some(Utc.from_utc_datetime(&date.and_time(time)))
 }
 
-// deserialize dates according to rfc1123
 #[cfg(any(feature = "azure-base", feature = "http-base"))]
+pub(crate) fn parse_rfc1123(v: &str) -> Result<chrono::DateTime<chrono::Utc>, chrono::ParseError> {
+    if let Some(dt) = parse_rfc1123_fast(v) {
+        return Ok(dt);
+    }
+    let naive = chrono::NaiveDateTime::parse_from_str(v, RFC1123_FMT)?;
+    Ok(chrono::TimeZone::from_utc_datetime(&chrono::Utc, &naive))
+}
+
+// deserialize dates according to rfc1123
+#[cfg(any(feature = "http-base", all(test, feature = "azure-base")))]
 pub(crate) fn deserialize_rfc1123<'de, D>(
     deserializer: D,
 ) -> Result<chrono::DateTime<chrono::Utc>, D::Error>
@@ -123,11 +132,7 @@ where
         where
             E: serde::de::Error,
         {
-            if let Some(dt) = parse_rfc1123_fast(v) {
-                return Ok(dt);
-            }
-            let naive = chrono::NaiveDateTime::parse_from_str(v, RFC1123_FMT).map_err(E::custom)?;
-            Ok(chrono::TimeZone::from_utc_datetime(&chrono::Utc, &naive))
+            parse_rfc1123(v).map_err(E::custom)
         }
     }
 
