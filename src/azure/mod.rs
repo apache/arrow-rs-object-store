@@ -709,4 +709,62 @@ mod tests {
             azure_storage_token
         );
     }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn azure_list_retries_truncated_xml_body() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+
+        let xml = concat!(
+            r#"<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs>"#,
+            r#"<Blob><Name>dir/a.parquet</Name><Properties>"#,
+            r#"<Last-Modified>Thu, 01 Jan 2026 12:00:00 GMT</Last-Modified>"#,
+            r#"<Content-Length>123</Content-Length><Content-Type>application/octet-stream</Content-Type>"#,
+            r#"<Etag>"0x8DC1"</Etag></Properties></Blob></Blobs><NextMarker /></EnumerationResults>"#
+        );
+
+        let handle = tokio::spawn(async move {
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                xml.len()
+            );
+            let mut buf = [0u8; 2048];
+            // Attempt 1: send 200 OK headers + partial XML, then drop socket
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = s.read(&mut buf).await;
+            s.write_all(hdr.as_bytes()).await.unwrap();
+            s.write_all(&xml.as_bytes()[..64]).await.unwrap();
+            drop(s);
+
+            // Attempt 2: send complete 200 OK XML listing
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = s.read(&mut buf).await;
+            s.write_all(hdr.as_bytes()).await.unwrap();
+            s.write_all(xml.as_bytes()).await.unwrap();
+        });
+
+        let store = MicrosoftAzureBuilder::new()
+            .with_account("test")
+            .with_container_name("test")
+            .with_endpoint(endpoint)
+            .with_allow_http(true)
+            .with_skip_signature(true)
+            .with_retry(crate::RetryConfig {
+                max_retries: 2,
+                retry_timeout: Duration::from_secs(5),
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+
+        let listed = store.list_with_delimiter(None).await.unwrap();
+        assert_eq!(listed.objects.len(), 1);
+        assert_eq!(listed.objects[0].location, Path::from("dir/a.parquet"));
+        handle.await.unwrap();
+    }
 }
