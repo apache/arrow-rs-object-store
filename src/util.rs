@@ -96,6 +96,9 @@ pub(crate) const OBJECT_STORE_COALESCE_PARALLEL: usize = 10;
 /// * Combine ranges less than `coalesce` bytes apart into a single call to `fetch`
 /// * Make multiple `fetch` requests in parallel (up to maximum of 10)
 ///
+/// A combined `fetch` can return fewer bytes than requested if it goes past the end of the
+/// object. A range that starts after those bytes is passed to `fetch` again on its own, so that
+/// it gives the same error as it would without combining.
 pub async fn coalesce_ranges<F, E, Fut>(
     ranges: &[Range<u64>],
     mut fetch: F,
@@ -119,20 +122,25 @@ where
     while let Some((idx, result)) = requests.next().await {
         fetched[idx] = result?;
     }
+    drop(requests);
 
-    Ok(ranges
-        .iter()
-        .map(|range| {
-            let idx = fetch_ranges.partition_point(|v| v.start <= range.start) - 1;
-            let fetch_range = &fetch_ranges[idx];
-            let fetch_bytes = &fetched[idx];
+    let mut ret = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let idx = fetch_ranges.partition_point(|v| v.start <= range.start) - 1;
+        let fetch_range = &fetch_ranges[idx];
+        let fetch_bytes = &fetched[idx];
 
-            let start = range.start - fetch_range.start;
-            let end = range.end - fetch_range.start;
-            let range = (start as usize)..(end as usize).min(fetch_bytes.len());
-            fetch_bytes.slice(range)
-        })
-        .collect())
+        let start = (range.start - fetch_range.start) as usize;
+        let end = (range.end - fetch_range.start) as usize;
+        let len = fetch_bytes.len();
+
+        ret.push(if start > len || (start == len && start < end) {
+            fetch(range.clone()).await?
+        } else {
+            fetch_bytes.slice(start..end.min(len))
+        });
+    }
+    Ok(ret)
 }
 
 /// Returns a sorted list of ranges that cover `ranges`
@@ -492,6 +500,33 @@ mod tests {
 
         let fetches = do_fetch(vec![0..1, 6..7, 8..9, 10..14, 9..10], 4).await;
         assert_eq!(fetches, vec![0..1, 6..14]);
+    }
+
+    #[tokio::test]
+    async fn test_coalesce_ranges_past_end() {
+        let data = Bytes::from_static(b"0123456789");
+        let fetch = |range: Range<u64>| {
+            let result = GetRange::Bounded(range)
+                .as_range(data.len() as u64)
+                .map(|r| data.slice(r.start as usize..r.end as usize));
+            futures_util::future::ready(result)
+        };
+
+        // Truncated to the end of the object
+        let bytes = coalesce_ranges(&[0..5, 8..20], fetch, 10).await.unwrap();
+        assert_eq!(bytes, vec!["01234", "89"]);
+
+        // Same error whether or not the ranges are combined
+        for past_end in [10..20, 12..20] {
+            for coalesce in [0, 10] {
+                let ranges = [0..5, past_end.clone()];
+                let err = coalesce_ranges(&ranges, fetch, coalesce).await.unwrap_err();
+                assert!(
+                    matches!(err, InvalidGetRange::StartTooLarge { requested, length: 10 } if requested == past_end.start),
+                    "{err}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
