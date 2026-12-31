@@ -23,6 +23,7 @@ use crate::azure::credential::{
 use crate::azure::{AzureCredential, AzureCredentialProvider, MicrosoftAzure, STORE};
 use crate::client::{CryptoProvider, HttpConnector, TokenCredentialProvider, http_connector};
 use crate::config::ConfigValue;
+use crate::path::Path;
 use crate::{ClientConfigKey, ClientOptions, Result, RetryConfig, StaticCredentialProvider};
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
@@ -771,12 +772,9 @@ impl MicrosoftAzureBuilder {
                     self.endpoint = Some(format!("https://{}", host));
 
                     // Attempt to infer the container name from the URL
-                    let container = parsed.path_segments().unwrap().next().expect(
-                        "iterator always contains at least one string (which may be empty)",
-                    );
-
-                    if !container.is_empty() {
-                        self.container_name = Some(validate(container)?);
+                    let path = Path::from_url_path(parsed.path())?;
+                    if let Some(container) = path.parts().next() {
+                        self.container_name = Some(validate(container.as_ref())?);
                     }
 
                     self.use_fabric_endpoint = true.into();
@@ -784,11 +782,9 @@ impl MicrosoftAzureBuilder {
 
                 Some((a, "dfs.core.windows.net")) | Some((a, "blob.core.windows.net")) => {
                     self.account_name = Some(validate(a)?);
-                    let container = parsed.path_segments().unwrap().next().expect(
-                        "iterator always contains at least one string (which may be empty)",
-                    );
-                    if !container.is_empty() {
-                        self.container_name = Some(validate(container)?);
+                    let path = Path::from_url_path(parsed.path())?;
+                    if let Some(container) = path.parts().next() {
+                        self.container_name = Some(validate(container.as_ref())?);
                     }
                 }
                 Some((a, "dfs.fabric.microsoft.com")) | Some((a, "blob.fabric.microsoft.com")) => {
@@ -798,11 +794,9 @@ impl MicrosoftAzureBuilder {
                     // - https://onelake.dfs.fabric.microsoft.com/<workspace>/<item>.<itemtype>/<path>/<fileName>
                     //
                     // See <https://learn.microsoft.com/en-us/fabric/onelake/onelake-access-api>
-                    let workspace = parsed.path_segments().unwrap().next().expect(
-                        "iterator always contains at least one string (which may be empty)",
-                    );
-                    if !workspace.is_empty() {
-                        self.container_name = Some(workspace.to_string())
+                    let path = Path::from_url_path(parsed.path())?;
+                    if let Some(workspace) = path.parts().next() {
+                        self.container_name = Some(workspace.as_ref().to_string())
                     }
                     self.use_fabric_endpoint = true.into();
                 }
@@ -1518,6 +1512,22 @@ mod tests {
         assert_eq!(builder.container_name.as_deref(), Some("container"));
         assert!(builder.use_fabric_endpoint.get().unwrap());
 
+        // Percent-encoded workspace should not be encoded again in requests
+        for host in [
+            "onelake.dfs.fabric.microsoft.com",
+            "ab000000000000000000000000000000.zab.dfs.fabric.microsoft.com",
+        ] {
+            let store = MicrosoftAzureBuilder::new()
+                .with_url(format!("https://{host}/My%20Workspace/my%20file"))
+                .with_skip_signature(true)
+                .build()
+                .unwrap();
+            let config = store.client.config();
+            assert_eq!(config.container, "My Workspace");
+            let url = config.path_url(&Path::from("my file"));
+            assert_eq!(url.path(), "/My%20Workspace/my%20file");
+        }
+
         let err_cases = [
             "mailto://account.blob.core.windows.net/",
             "az://blob.mydomain/",
@@ -1526,6 +1536,7 @@ mod tests {
             "abfss://file_system.bar@account.dfs.core.windows.net/",
             "https://blob.mydomain/",
             "https://blob.foo.dfs.core.windows.net/",
+            "https://account.blob.core.windows.net//container/path",
         ];
         let mut builder = MicrosoftAzureBuilder::new();
         for case in err_cases {

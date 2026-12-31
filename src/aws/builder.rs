@@ -27,6 +27,7 @@ use crate::aws::{
 };
 use crate::client::{CryptoProvider, HttpConnector, TokenCredentialProvider, http_connector};
 use crate::config::ConfigValue;
+use crate::path::Path;
 use crate::{ClientConfigKey, ClientOptions, Result, RetryConfig, StaticCredentialProvider};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
@@ -825,9 +826,9 @@ impl AmazonS3Builder {
             "https" => match host.splitn(4, '.').collect_tuple() {
                 Some(("s3", region, "amazonaws", "com")) => {
                     self.region = Some(region.to_string());
-                    let bucket = parsed.path_segments().into_iter().flatten().next();
-                    if let Some(bucket) = bucket {
-                        self.bucket_name = Some(bucket.into());
+                    let path = Path::from_url_path(parsed.path())?;
+                    if let Some(bucket) = path.parts().next() {
+                        self.bucket_name = Some(bucket.as_ref().to_string());
                     }
                 }
                 // Path-style dual-stack endpoint, e.g. `s3.dualstack.<region>.amazonaws.com`.
@@ -835,9 +836,9 @@ impl AmazonS3Builder {
                     self.region = Some(region.to_string());
                     // Override endpoint to explicitly preserve dualstack address
                     self.endpoint = Some(format!("https://s3.dualstack.{region}.amazonaws.com"));
-                    let bucket = parsed.path_segments().into_iter().flatten().next();
-                    if let Some(bucket) = bucket {
-                        self.bucket_name = Some(bucket.into());
+                    let path = Path::from_url_path(parsed.path())?;
+                    if let Some(bucket) = path.parts().next() {
+                        self.bucket_name = Some(bucket.as_ref().to_string());
                     }
                 }
                 Some((bucket, "s3", "amazonaws", "com")) => {
@@ -868,9 +869,9 @@ impl AmazonS3Builder {
                     let endpoint = format!("https://{account}.r2.cloudflarestorage.com");
                     self.endpoint = Some(endpoint);
 
-                    let bucket = parsed.path_segments().into_iter().flatten().next();
-                    if let Some(bucket) = bucket {
-                        self.bucket_name = Some(bucket.into());
+                    let path = Path::from_url_path(parsed.path())?;
+                    if let Some(bucket) = path.parts().next() {
+                        self.bucket_name = Some(bucket.as_ref().to_string());
                     }
                 }
                 Some((account, jurisdiction, "r2", "cloudflarestorage.com")) => {
@@ -879,9 +880,9 @@ impl AmazonS3Builder {
                         format!("https://{account}.{jurisdiction}.r2.cloudflarestorage.com");
                     self.endpoint = Some(endpoint);
 
-                    let bucket = parsed.path_segments().into_iter().flatten().next();
-                    if let Some(bucket) = bucket {
-                        self.bucket_name = Some(bucket.into());
+                    let path = Path::from_url_path(parsed.path())?;
+                    if let Some(bucket) = path.parts().next() {
+                        self.bucket_name = Some(bucket.as_ref().to_string());
                     }
                 }
                 _ => return Err(Error::UrlNotRecognised { url: url.into() }.into()),
@@ -1960,6 +1961,26 @@ mod tests {
             Some("https://account123.eu.r2.cloudflarestorage.com".to_string())
         );
 
+        for url in [
+            "https://s3.region.amazonaws.com/%62ucket/path",
+            "https://s3.region.amazonaws.com/bucket%2Fpath",
+        ] {
+            let mut builder = AmazonS3Builder::new();
+            builder.parse_url(url).unwrap();
+            assert_eq!(builder.bucket_name, Some("bucket".to_string()));
+        }
+
+        // Path-style URLs without a bucket
+        for url in [
+            "https://s3.region.amazonaws.com",
+            "https://s3.dualstack.us-east-1.amazonaws.com/",
+            "https://account123.r2.cloudflarestorage.com/",
+            "https://account123.eu.r2.cloudflarestorage.com/",
+        ] {
+            let err = AmazonS3Builder::new().with_url(url).build().unwrap_err();
+            assert!(err.to_string().contains("Missing bucket name"), "{err}");
+        }
+
         let err_cases = [
             "mailto://bucket/path",
             "https://s3.bucket.mydomain.com",
@@ -1968,6 +1989,8 @@ mod tests {
             "https://bucket.s3.region.bar.amazonaws.com",
             "https://bucket.foo.s3.amazonaws.com",
             "https://account.r2.eu.cloudflarestorage.com/bucket",
+            "https://s3.region.amazonaws.com//bucket/path",
+            "https://s3.region.amazonaws.com/bucket//path",
         ];
         let mut builder = AmazonS3Builder::new();
         for case in err_cases {
