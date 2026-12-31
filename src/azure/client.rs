@@ -16,6 +16,7 @@
 // under the License.
 
 use super::credential::AzureCredential;
+use crate::azure::checksum::{Checksum, md5_base64};
 use crate::azure::credential::*;
 use crate::azure::{AzureCredentialProvider, STORE};
 use crate::client::batch::{
@@ -197,6 +198,7 @@ pub(crate) struct AzureConfig {
     pub disable_tagging: bool,
     pub client_options: ClientOptions,
     pub encryption_headers: AzureEncryptionHeaders,
+    pub checksum: Option<Checksum>,
 }
 
 impl AzureConfig {
@@ -431,6 +433,13 @@ impl PutRequest<'_> {
         Self { builder, ..self }
     }
 
+    fn with_checksum(mut self) -> Self {
+        if let Some(Checksum::MD5) = self.config.checksum {
+            self.builder = self.builder.header(&CONTENT_MD5, md5_base64(&self.payload));
+        }
+        self
+    }
+
     async fn send(self) -> Result<HttpResponse> {
         let credential = self.config.get_credential().await?;
         let sensitive = self.config.is_sensitive(&credential);
@@ -615,6 +624,7 @@ impl AzureClient {
 
         let builder = self
             .put_request(path, payload)
+            .with_checksum()
             .with_attributes(attributes)
             .with_extensions(extensions)
             .with_tags(tags);
@@ -660,6 +670,7 @@ impl AzureClient {
         let block_id = BASE64_STANDARD.encode(content_id);
 
         self.put_request(path, payload)
+            .with_checksum()
             .query(&[("comp", "block"), ("blockid", &block_id)])
             .idempotent(true)
             .send()
@@ -1617,6 +1628,7 @@ mod tests {
             disable_tagging: false,
             client_options: Default::default(),
             encryption_headers: Default::default(),
+            checksum: None,
         };
 
         AzureClient::new(config, HttpClient::new(Client::new()))
@@ -1732,6 +1744,7 @@ mod tests {
                 Some(BASE64_STANDARD.encode([7_u8; 32])),
             )
             .unwrap(),
+            checksum: None,
         };
 
         let client = AzureClient::new(config, HttpClient::new(Client::new()));
@@ -2255,5 +2268,258 @@ Time:2018-06-14T16:46:54.6040685Z</Message></Error>\r
 
         crate::client::mock_server::assert_list_error_mapping(&mock, &store, STORE).await;
         mock.shutdown().await;
+    }
+
+    #[cfg(feature = "reqwest")]
+    fn assert_shared_key_auth(
+        endpoint: &str,
+        req: &http::Request<hyper::body::Incoming>,
+        access_key: &str,
+    ) {
+        let key = AzureAccessKey::try_new(access_key).unwrap();
+        let req_url = Url::parse(&format!("{endpoint}{}", req.uri())).unwrap();
+        let expected = generate_authorization(
+            crypto_provider(None).unwrap(),
+            req.headers(),
+            &req_url,
+            req.method(),
+            "testaccount",
+            &key,
+        )
+        .unwrap();
+        assert_eq!(
+            req.headers()
+                .get(http::header::AUTHORIZATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            expected
+        );
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn test_put_blob_content_md5() {
+        const ACCESS_KEY: &str = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==";
+        let server = crate::client::mock_server::MockServer::new().await;
+        let endpoint = server.url().to_string();
+
+        let store = crate::azure::MicrosoftAzureBuilder::new()
+            .with_account("testaccount")
+            .with_container_name("testcontainer")
+            .with_access_key(ACCESS_KEY)
+            .with_allow_http(true)
+            .with_endpoint(endpoint.clone())
+            .with_checksum_algorithm(Checksum::MD5)
+            .build()
+            .unwrap();
+
+        let cases = [
+            (
+                PutPayload::from_static(b"hello world"),
+                "XrY7u+Ae7tCTyyK7j1rNww==",
+            ),
+            (PutPayload::new(), "1B2M2Y8AsgTpgAmY7PhCfg=="),
+            (
+                PutPayload::from_iter([Bytes::from_static(b"hel"), Bytes::from_static(b"lo")]),
+                "XUFAKrxLKna5cZ2REBfFkg==",
+            ),
+        ];
+
+        for (payload, expected_md5) in cases {
+            let endpoint = endpoint.clone();
+            server.push_fn(move |req| {
+                assert_eq!(req.method(), Method::PUT);
+                assert_eq!(
+                    req.headers().get(&CONTENT_MD5).unwrap().to_str().unwrap(),
+                    expected_md5
+                );
+                assert_shared_key_auth(&endpoint, &req, ACCESS_KEY);
+                http::Response::builder()
+                    .status(201)
+                    .header("etag", "\"test-etag\"")
+                    .body(String::new())
+                    .unwrap()
+            });
+
+            store.put(&Path::from("file.txt"), payload).await.unwrap();
+        }
+
+        // Disabled by default: Content-MD5 must not be sent.
+        let default_store = crate::azure::MicrosoftAzureBuilder::new()
+            .with_account("testaccount")
+            .with_container_name("testcontainer")
+            .with_access_key(ACCESS_KEY)
+            .with_allow_http(true)
+            .with_endpoint(endpoint.clone())
+            .build()
+            .unwrap();
+
+        server.push_fn(|req| {
+            assert_eq!(req.method(), Method::PUT);
+            assert!(req.headers().get(&CONTENT_MD5).is_none());
+            assert!(req.headers().get("x-ms-content-crc64").is_none());
+            assert!(req.headers().get("x-ms-blob-content-md5").is_none());
+            http::Response::builder()
+                .status(201)
+                .header("etag", "\"test-etag\"")
+                .body(String::new())
+                .unwrap()
+        });
+
+        default_store
+            .put(
+                &Path::from("file.txt"),
+                PutPayload::from_static(b"hello world"),
+            )
+            .await
+            .unwrap();
+
+        server.shutdown().await;
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn test_put_multipart_content_md5() {
+        use crate::multipart::MultipartStore;
+
+        const ACCESS_KEY: &str = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==";
+        let server = crate::client::mock_server::MockServer::new().await;
+        let endpoint = server.url().to_string();
+        let path = Path::from("multipart.bin");
+
+        let store = crate::azure::MicrosoftAzureBuilder::new()
+            .with_account("testaccount")
+            .with_container_name("testcontainer")
+            .with_access_key(ACCESS_KEY)
+            .with_allow_http(true)
+            .with_endpoint(endpoint.clone())
+            .with_checksum_algorithm(Checksum::MD5)
+            .build()
+            .unwrap();
+
+        // ObjectStore::put_multipart sends per-part Content-MD5 on Put Block and omits checksum
+        // headers on Put Block List.
+        for expected_md5 in ["VQz2tuYPZaDjEEom5w/qQg==", "kguRS8oKcHgLQIgbjzdhNQ=="] {
+            let endpoint = endpoint.clone();
+            server.push_fn(move |req| {
+                assert_eq!(req.method(), Method::PUT);
+                assert!(req.uri().query().unwrap().contains("comp=block&"));
+                assert_eq!(
+                    req.headers().get(&CONTENT_MD5).unwrap().to_str().unwrap(),
+                    expected_md5
+                );
+                assert_shared_key_auth(&endpoint, &req, ACCESS_KEY);
+                http::Response::builder()
+                    .status(201)
+                    .body(String::new())
+                    .unwrap()
+            });
+        }
+        let endpoint_clone = endpoint.clone();
+        server.push_fn(move |req| {
+            assert_eq!(req.method(), Method::PUT);
+            assert_eq!(req.uri().query(), Some("comp=blocklist"));
+            assert!(req.headers().get(&CONTENT_MD5).is_none());
+            assert!(req.headers().get("x-ms-blob-content-md5").is_none());
+            assert_shared_key_auth(&endpoint_clone, &req, ACCESS_KEY);
+            http::Response::builder()
+                .status(201)
+                .header("etag", "\"test-etag\"")
+                .body(String::new())
+                .unwrap()
+        });
+
+        let mut upload = store.put_multipart(&path).await.unwrap();
+        upload
+            .put_part(PutPayload::from_iter([
+                Bytes::from_static(b"first "),
+                Bytes::from_static(b"part"),
+            ]))
+            .await
+            .unwrap();
+        upload
+            .put_part(PutPayload::from_static(b"second part"))
+            .await
+            .unwrap();
+        upload.complete().await.unwrap();
+
+        // MultipartStore API also sends Content-MD5 on Put Block and omits it on Put Block List.
+        let endpoint_clone = endpoint.clone();
+        server.push_fn(move |req| {
+            assert_eq!(req.method(), Method::PUT);
+            assert!(req.uri().query().unwrap().contains("comp=block&"));
+            assert_eq!(
+                req.headers().get(&CONTENT_MD5).unwrap().to_str().unwrap(),
+                "XUFAKrxLKna5cZ2REBfFkg=="
+            );
+            assert_shared_key_auth(&endpoint_clone, &req, ACCESS_KEY);
+            http::Response::builder()
+                .status(201)
+                .body(String::new())
+                .unwrap()
+        });
+        server.push_fn(|req| {
+            assert_eq!(req.method(), Method::PUT);
+            assert_eq!(req.uri().query(), Some("comp=blocklist"));
+            assert!(req.headers().get(&CONTENT_MD5).is_none());
+            assert!(req.headers().get("x-ms-blob-content-md5").is_none());
+            http::Response::builder()
+                .status(201)
+                .header("etag", "\"test-etag\"")
+                .body(String::new())
+                .unwrap()
+        });
+
+        let id = store.create_multipart(&path).await.unwrap();
+        let part = store
+            .put_part(&path, &id, 0, PutPayload::from_static(b"hello"))
+            .await
+            .unwrap();
+        store
+            .complete_multipart(&path, &id, vec![part])
+            .await
+            .unwrap();
+
+        // Disabled by default: neither Put Block nor Put Block List sends checksum headers.
+        let default_store = crate::azure::MicrosoftAzureBuilder::new()
+            .with_account("testaccount")
+            .with_container_name("testcontainer")
+            .with_access_key(ACCESS_KEY)
+            .with_allow_http(true)
+            .with_endpoint(endpoint)
+            .build()
+            .unwrap();
+
+        server.push_fn(|req| {
+            assert_eq!(req.method(), Method::PUT);
+            assert!(req.uri().query().unwrap().contains("comp=block&"));
+            assert!(req.headers().get(&CONTENT_MD5).is_none());
+            assert!(req.headers().get("x-ms-content-crc64").is_none());
+            http::Response::builder()
+                .status(201)
+                .body(String::new())
+                .unwrap()
+        });
+        server.push_fn(|req| {
+            assert_eq!(req.method(), Method::PUT);
+            assert_eq!(req.uri().query(), Some("comp=blocklist"));
+            assert!(req.headers().get(&CONTENT_MD5).is_none());
+            assert!(req.headers().get("x-ms-blob-content-md5").is_none());
+            http::Response::builder()
+                .status(201)
+                .header("etag", "\"test-etag\"")
+                .body(String::new())
+                .unwrap()
+        });
+
+        let mut upload = default_store.put_multipart(&path).await.unwrap();
+        upload
+            .put_part(PutPayload::from_static(b"hello"))
+            .await
+            .unwrap();
+        upload.complete().await.unwrap();
+
+        server.shutdown().await;
     }
 }
