@@ -25,9 +25,6 @@ use super::Result;
 use bytes::Bytes;
 use futures_util::{Stream, stream::StreamExt};
 
-#[cfg(any(feature = "azure-base", feature = "http-base"))]
-pub(crate) static RFC1123_FMT: &str = "%a, %d %h %Y %T GMT";
-
 // deserialize dates according to rfc1123
 #[cfg(any(feature = "azure-base", feature = "http-base"))]
 pub(crate) fn deserialize_rfc1123<'de, D>(
@@ -36,10 +33,25 @@ pub(crate) fn deserialize_rfc1123<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    let s: String = serde::Deserialize::deserialize(deserializer)?;
-    let naive =
-        chrono::NaiveDateTime::parse_from_str(&s, RFC1123_FMT).map_err(serde::de::Error::custom)?;
-    Ok(chrono::TimeZone::from_utc_datetime(&chrono::Utc, &naive))
+    const RFC1123_FMT: &str = "%a, %d %h %Y %T GMT";
+
+    struct Rfc1123Visitor;
+
+    impl serde::de::Visitor<'_> for Rfc1123Visitor {
+        type Value = chrono::DateTime<chrono::Utc>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an RFC 1123 date")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+            let naive = chrono::NaiveDateTime::parse_from_str(s, RFC1123_FMT).map_err(E::custom)?;
+            Ok(naive.and_utc())
+        }
+    }
+
+    // Parse within the visitor to avoid allocating an intermediate `String`
+    deserializer.deserialize_str(Rfc1123Visitor)
 }
 
 /// Collect a stream into [`Bytes`] avoiding copying in the event of a single chunk

@@ -50,7 +50,7 @@ use http::{
 };
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use url::Url;
@@ -1167,11 +1167,11 @@ impl ListClient for Arc<AzureClient> {
         let (parts, body) = response.into_parts();
 
         let response = body
-            .bytes()
+            .text()
             .await
             .map_err(|source| Error::ListResponseBody { source })?;
 
-        let mut response: ListResultInternal = quick_xml::de::from_reader(response.reader())
+        let mut response: ListResultInternal<'_> = quick_xml::de::from_str(&response)
             .map_err(|source| Error::InvalidListResponse { source })?;
 
         let token = response.next_marker.take().filter(|x| !x.is_empty());
@@ -1201,15 +1201,13 @@ impl ListClient for Arc<AzureClient> {
 /// Raw / internal response from list requests
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct ListResultInternal {
-    pub prefix: Option<String>,
-    pub max_results: Option<u32>,
-    pub delimiter: Option<String>,
+struct ListResultInternal<'a> {
     pub next_marker: Option<String>,
-    pub blobs: Blobs,
+    #[serde(borrow)]
+    pub blobs: Blobs<'a>,
 }
 
-fn to_list_result(value: ListResultInternal, prefix: Option<&str>) -> Result<ListResult> {
+fn to_list_result(value: ListResultInternal<'_>, prefix: Option<&str>) -> Result<ListResult> {
     let prefix = prefix.unwrap_or_default();
     let common_prefixes = value
         .blobs
@@ -1242,36 +1240,34 @@ fn to_list_result(value: ListResultInternal, prefix: Option<&str>) -> Result<Lis
 /// Collection of blobs and potentially shared prefixes returned from list requests.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct Blobs {
-    #[serde(default)]
-    pub blob_prefix: Vec<BlobPrefix>,
-    #[serde(rename = "Blob", default)]
-    pub blobs: Vec<Blob>,
+struct Blobs<'a> {
+    #[serde(borrow, default)]
+    pub blob_prefix: Vec<BlobPrefix<'a>>,
+    #[serde(borrow, rename = "Blob", default)]
+    pub blobs: Vec<Blob<'a>>,
 }
 
 /// Common prefix in list blobs response
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct BlobPrefix {
-    pub name: String,
+struct BlobPrefix<'a> {
+    #[serde(borrow)]
+    pub name: Cow<'a, str>,
 }
 
 /// Details for a specific blob
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct Blob {
-    pub name: String,
-    pub version_id: Option<String>,
-    pub is_current_version: Option<bool>,
-    pub deleted: Option<bool>,
+struct Blob<'a> {
+    #[serde(borrow)]
+    pub name: Cow<'a, str>,
     pub properties: BlobProperties,
-    pub metadata: Option<HashMap<String, String>>,
 }
 
-impl TryFrom<Blob> for ObjectMeta {
+impl TryFrom<Blob<'_>> for ObjectMeta {
     type Error = crate::Error;
 
-    fn try_from(value: Blob) -> Result<Self> {
+    fn try_from(value: Blob<'_>) -> Result<Self> {
         Ok(Self {
             location: Path::parse(value.name)?,
             last_modified: value.properties.last_modified,
@@ -1292,12 +1288,6 @@ struct BlobProperties {
     pub last_modified: DateTime<Utc>,
     #[serde(rename = "Content-Length")]
     pub content_length: u64,
-    #[serde(rename = "Content-Type")]
-    pub content_type: String,
-    #[serde(rename = "Content-Encoding")]
-    pub content_encoding: Option<String>,
-    #[serde(rename = "Content-Language")]
-    pub content_language: Option<String>,
     #[serde(rename = "Etag")]
     pub e_tag: Option<String>,
     #[serde(rename = "ResourceType")]
@@ -1393,6 +1383,7 @@ mod tests {
     use bytes::Bytes;
     use regex::bytes::Regex;
     use reqwest::Client;
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
@@ -1475,7 +1466,8 @@ mod tests {
     <NextMarker />
 </EnumerationResults>";
 
-        let _list_blobs_response_internal: ListResultInternal = quick_xml::de::from_str(S).unwrap();
+        let _list_blobs_response_internal: ListResultInternal<'_> =
+            quick_xml::de::from_str(S).unwrap();
     }
 
     #[test]
@@ -1545,7 +1537,8 @@ mod tests {
     <NextMarker/>
 </EnumerationResults>";
 
-        let _list_blobs_response_internal: ListResultInternal = quick_xml::de::from_str(S).unwrap();
+        let _list_blobs_response_internal: ListResultInternal<'_> =
+            quick_xml::de::from_str(S).unwrap();
     }
 
     #[test]

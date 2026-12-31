@@ -947,11 +947,11 @@ impl ListClient for Arc<GoogleCloudStorageClient> {
         let (parts, body) = response.into_parts();
 
         let response = body
-            .bytes()
+            .text()
             .await
             .map_err(|source| Error::ListResponseBody { source })?;
 
-        let mut response: ListResponse = quick_xml::de::from_reader(response.reader())
+        let mut response: ListResponse<'_> = quick_xml::de::from_str(&response)
             .map_err(|source| Error::InvalidListResponse { source })?;
 
         let token = response.next_continuation_token.take();
