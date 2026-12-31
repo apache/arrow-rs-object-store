@@ -312,7 +312,7 @@ fn get_range_meta(
     response: &http::response::Parts,
 ) -> Result<(Range<u64>, ObjectMeta), GetResultError> {
     let mut meta = header_meta(location, &response.headers, cfg)?;
-    // S3 answers a suffix range on an empty object with 200, as no byte range can describe it
+    // No byte range can describe a suffix of an empty object, so a server may answer with 200
     let empty_suffix = matches!(range, Some(GetRange::Suffix(_)))
         && response.status == StatusCode::OK
         && meta.size == 0;
