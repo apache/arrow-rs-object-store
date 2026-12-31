@@ -553,7 +553,7 @@ fn delegation_key_expiry(key: &UserDelegationKey, requested: DateTime<Utc>) -> D
 
 #[derive(Debug)]
 pub(crate) struct AzureClient {
-    config: AzureConfig,
+    config: Arc<AzureConfig>,
     client: HttpClient,
     /// Caches the user delegation key used to sign SAS URLs.
     ///
@@ -567,7 +567,7 @@ impl AzureClient {
     /// create a new instance of [AzureClient]
     pub(crate) fn new(config: AzureConfig, client: HttpClient) -> Self {
         Self {
-            config,
+            config: Arc::new(config),
             client,
             delegation_key_cache: TokenCache::default().with_min_ttl(DELEGATION_KEY_MIN_TTL),
         }
@@ -885,12 +885,13 @@ impl AzureClient {
     /// Make a Get User Delegation Key request
     /// <https://docs.microsoft.com/en-us/rest/api/storageservices/get-user-delegation-key>
     async fn get_delegation_key_inner(
-        &self,
+        config: &AzureConfig,
+        client: &HttpClient,
         start: &DateTime<Utc>,
         end: &DateTime<Utc>,
     ) -> Result<UserDelegationKey> {
-        let credential = self.get_credential().await?;
-        let url = self.config.service.clone();
+        let credential = config.get_credential().await?;
+        let url = config.service.clone();
 
         let start = start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let expiry = end.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -902,15 +903,14 @@ impl AzureClient {
         ));
         body.push_str("</KeyInfo>");
 
-        let sensitive = self.config.is_sensitive(&credential);
+        let sensitive = config.is_sensitive(&credential);
 
-        let response = self
-            .client
+        let response = client
             .post(url.as_str())
             .body(body)
             .query(&[("restype", "service"), ("comp", "userdelegationkey")])
-            .with_azure_authorization(self.crypto(), &credential, &self.config.account)?
-            .retryable(&self.config.retry_config)
+            .with_azure_authorization(config.crypto.as_deref(), &credential, &config.account)?
+            .retryable(&config.retry_config)
             .sensitive(sensitive)
             .idempotent(true)
             .send()
@@ -978,24 +978,30 @@ impl AzureClient {
     ) -> Result<UserDelegationKey> {
         if expires_in <= DELEGATION_KEY_MIN_TTL {
             self.delegation_key_cache
-                .get_or_insert_with(|| self.get_delegation_key(DELEGATION_KEY_VALIDITY))
+                .get_or_insert_with(|| {
+                    let config = Arc::clone(&self.config);
+                    let client = self.client.clone();
+                    async move {
+                        Self::get_delegation_key(&config, &client, DELEGATION_KEY_VALIDITY).await
+                    }
+                })
                 .await
         } else {
-            self.get_delegation_key_inner(&sas_start, &sas_expiry).await
+            Self::get_delegation_key_inner(&self.config, &self.client, &sas_start, &sas_expiry)
+                .await
         }
     }
 
     /// Fetch a user delegation key valid for `validity` and wrap it as a
     /// [`TemporaryToken`] so [`TokenCache`] can expire it.
     async fn get_delegation_key(
-        &self,
+        config: &AzureConfig,
+        client: &HttpClient,
         validity: Duration,
     ) -> Result<TemporaryToken<UserDelegationKey>> {
         let start = chrono::Utc::now();
         let requested_expiry = start + validity;
-        let key = self
-            .get_delegation_key_inner(&start, &requested_expiry)
-            .await?;
+        let key = Self::get_delegation_key_inner(config, client, &start, &requested_expiry).await?;
         // Expire the cache entry when the key Azure granted does (it may clamp it).
         let expiry = delegation_key_expiry(&key, requested_expiry);
         let ttl = (expiry - chrono::Utc::now()).to_std().unwrap_or(validity);
