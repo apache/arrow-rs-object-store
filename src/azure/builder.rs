@@ -20,7 +20,7 @@ use crate::azure::credential::{
     AzureAccessKey, AzureCliCredential, ClientSecretOAuthProvider, FabricTokenOAuthProvider,
     ImdsManagedIdentityProvider, WorkloadIdentityOAuthProvider,
 };
-use crate::azure::{AzureCredential, AzureCredentialProvider, MicrosoftAzure, STORE};
+use crate::azure::{AzureCredential, AzureCredentialProvider, Checksum, MicrosoftAzure, STORE};
 use crate::client::{CryptoProvider, HttpConnector, TokenCredentialProvider, http_connector};
 use crate::config::ConfigValue;
 use crate::{ClientConfigKey, ClientOptions, Result, RetryConfig, StaticCredentialProvider};
@@ -204,6 +204,8 @@ pub struct MicrosoftAzureBuilder {
     credential_type: Option<String>,
     /// Base64-encoded 256-bit customer-provided encryption key
     encryption_key: Option<String>,
+    /// Checksum algorithm which has to be used for object integrity check during upload
+    checksum_algorithm: Option<ConfigValue<Checksum>>,
     /// The [`HttpConnector`] to use
     http_connector: Option<Arc<dyn HttpConnector>>,
 }
@@ -434,6 +436,15 @@ pub enum AzureConfigKey {
     /// - `encryption_key`
     EncryptionKey,
 
+    /// Set the checksum algorithm for this client
+    ///
+    /// See [`MicrosoftAzureBuilder::with_checksum_algorithm`] for details.
+    ///
+    /// Supported keys:
+    /// - `azure_checksum_algorithm`
+    /// - `checksum_algorithm`
+    Checksum,
+
     /// Client options
     Client(ClientConfigKey),
 }
@@ -466,6 +477,7 @@ impl AsRef<str> for AzureConfigKey {
             Self::FabricClusterIdentifier => "azure_fabric_cluster_identifier",
             Self::CredentialType => "azure_credential_type",
             Self::EncryptionKey => "azure_storage_encryption_key",
+            Self::Checksum => "azure_checksum_algorithm",
             Self::Client(key) => key.as_ref(),
         }
     }
@@ -524,6 +536,7 @@ impl FromStr for AzureConfigKey {
             }
             "azure_credential_type" | "credential_type" => Ok(Self::CredentialType),
             "azure_storage_encryption_key" | "encryption_key" => Ok(Self::EncryptionKey),
+            "azure_checksum_algorithm" | "checksum_algorithm" => Ok(Self::Checksum),
             // Backwards compatibility
             "azure_allow_http" => Ok(Self::Client(ClientConfigKey::AllowHttp)),
             _ => match s.strip_prefix("azure_").unwrap_or(s).parse() {
@@ -653,6 +666,9 @@ impl MicrosoftAzureBuilder {
             }
             AzureConfigKey::CredentialType => self.credential_type = Some(value.into()),
             AzureConfigKey::EncryptionKey => self.encryption_key = Some(value.into()),
+            AzureConfigKey::Checksum => {
+                self.checksum_algorithm = Some(ConfigValue::Deferred(value.into()))
+            }
         };
         self
     }
@@ -696,6 +712,7 @@ impl MicrosoftAzureBuilder {
             AzureConfigKey::FabricClusterIdentifier => self.fabric_cluster_identifier.clone(),
             AzureConfigKey::CredentialType => self.credential_type.clone(),
             AzureConfigKey::EncryptionKey => self.encryption_key.clone(),
+            AzureConfigKey::Checksum => self.checksum_algorithm.as_ref().map(ToString::to_string),
         }
     }
 
@@ -1037,6 +1054,23 @@ impl MicrosoftAzureBuilder {
         self
     }
 
+    /// Sets the checksum algorithm used to verify payload integrity during upload.
+    ///
+    /// When set to [`Checksum::MD5`], uploads compute MD5 over the payload and send it
+    /// in the `Content-MD5` header on Put Blob and Put Block requests so Azure Blob Storage
+    /// rejects corrupted uploads before committing them.
+    ///
+    /// Whole-object `x-ms-blob-content-md5` is not sent on Put Block List requests.
+    ///
+    /// See [Put Blob] and [Put Block] for details.
+    ///
+    /// [Put Blob]: https://learn.microsoft.com/en-us/rest/api/storageservices/put-blob
+    /// [Put Block]: https://learn.microsoft.com/en-us/rest/api/storageservices/put-block
+    pub fn with_checksum_algorithm(mut self, checksum_algorithm: Checksum) -> Self {
+        self.checksum_algorithm = Some(checksum_algorithm.into());
+        self
+    }
+
     /// The [`HttpConnector`] to use
     ///
     /// On non-WASM32 platforms uses [`reqwest`] by default, on WASM32 platforms must be provided
@@ -1322,6 +1356,8 @@ impl MicrosoftAzureBuilder {
                 },
             )?;
 
+        let checksum = self.checksum_algorithm.map(|x| x.get()).transpose()?;
+
         let config = AzureConfig {
             account,
             is_emulator,
@@ -1334,6 +1370,7 @@ impl MicrosoftAzureBuilder {
             credentials: auth,
             crypto: self.crypto,
             encryption_headers,
+            checksum,
         };
 
         let http_client = http.connect(&config.client_options)?;
@@ -1796,5 +1833,46 @@ mod tests {
         } else {
             panic!("{key} not propagated as ClientConfigKey");
         }
+    }
+
+    #[test]
+    fn azure_checksum_algorithm_config() {
+        assert_eq!(
+            AzureConfigKey::Checksum.as_ref(),
+            "azure_checksum_algorithm"
+        );
+
+        let builder = MicrosoftAzureBuilder::new().with_checksum_algorithm(Checksum::MD5);
+        assert_eq!(
+            builder.get_config_value(&AzureConfigKey::Checksum),
+            Some("md5".to_string())
+        );
+        assert_eq!(
+            builder.checksum_algorithm.unwrap().get().unwrap(),
+            Checksum::MD5
+        );
+
+        for (key, value) in [
+            ("azure_checksum_algorithm", "MD5"),
+            ("checksum_algorithm", "md5"),
+        ] {
+            let builder = MicrosoftAzureBuilder::new().with_config(key.parse().unwrap(), value);
+            assert_eq!(
+                builder.checksum_algorithm.unwrap().get().unwrap(),
+                Checksum::MD5
+            );
+        }
+
+        let err = MicrosoftAzureBuilder::new()
+            .with_config(AzureConfigKey::Checksum, "sha256")
+            .checksum_algorithm
+            .unwrap()
+            .get()
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "Generic Config error: \"sha256\" is not a valid checksum algorithm"
+        );
     }
 }

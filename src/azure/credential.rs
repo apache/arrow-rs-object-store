@@ -50,7 +50,7 @@ static AZURE_VERSION: HeaderValue = HeaderValue::from_static("2023-11-03");
 pub(crate) static VERSION: HeaderName = HeaderName::from_static("x-ms-version");
 pub(crate) static BLOB_TYPE: HeaderName = HeaderName::from_static("x-ms-blob-type");
 pub(crate) static COPY_SOURCE: HeaderName = HeaderName::from_static("x-ms-copy-source");
-static CONTENT_MD5: HeaderName = HeaderName::from_static("content-md5");
+pub(crate) static CONTENT_MD5: HeaderName = HeaderName::from_static("content-md5");
 static PARTNER_TOKEN: HeaderName = HeaderName::from_static("x-ms-partner-token");
 static CLUSTER_IDENTIFIER: HeaderName = HeaderName::from_static("x-ms-cluster-identifier");
 static WORKLOAD_RESOURCE: HeaderName = HeaderName::from_static("x-ms-workload-resource-moniker");
@@ -354,7 +354,7 @@ fn invalid_request(error: impl std::error::Error + Send + Sync + 'static) -> cra
 
 /// Generate signed key for authorization via access keys
 /// <https://docs.microsoft.com/en-us/rest/api/storageservices/authorize-with-shared-key>
-fn generate_authorization(
+pub(super) fn generate_authorization(
     crypto: &dyn CryptoProvider,
     h: &HeaderMap,
     u: &Url,

@@ -49,6 +49,7 @@ use crate::retry::{MultipartRetry, RetryPolicy};
 pub use credential::{AzureAccessKey, AzureAuthorizer, authority_hosts};
 
 mod builder;
+mod checksum;
 mod client;
 mod credential;
 
@@ -58,6 +59,7 @@ use crate::azure::client::AzureClient;
 use crate::client::parts::Parts;
 use crate::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
 pub use builder::{AzureConfigKey, MicrosoftAzureBuilder, split_sas};
+pub use checksum::Checksum;
 pub use credential::AzureCredential;
 
 const STORE: &str = "MicrosoftAzure";

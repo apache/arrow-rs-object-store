@@ -98,7 +98,7 @@ ring = ["dep:ring", "rustls-pki-types"]
 
 # Implementation base features.
 # These compile provider logic without forcing reqwest or a crypto provider.
-azure-base = ["cloud-base", "httparse"]
+azure-base = ["cloud-base", "httparse", "md-5"]
 gcp-base = ["cloud-base", "httparse"]
 aws-base = ["aws-core", "md-5"]
 http-base = ["cloud-base"]
