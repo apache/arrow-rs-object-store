@@ -22,7 +22,6 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
-use tokio::task::AbortHandle;
 
 /// How long before `min_ttl` to refresh a token eagerly
 const REFRESH_TTL: Duration = Duration::from_secs(60);
@@ -43,8 +42,8 @@ pub(crate) struct TemporaryToken<T> {
 /// Tokens within [`REFRESH_TTL`] of no longer being usable are refreshed in the
 /// background, with callers continuing to use the cached token in the meantime.
 ///
-/// Fetches are spawned if there is a tokio runtime, so that they make progress even if the
-/// caller that started them is not being polled, e.g. as it is part of a `select!` or
+/// Fetches are spawned on a separate task if there is a tokio runtime, so that they make progress
+/// even if the caller that started them is not being polled, e.g. as it is part of a `select!` or
 /// buffered stream. Without a runtime such a caller will block others needing a new token.
 #[derive(Debug)]
 pub(crate) struct TokenCache<T> {
@@ -56,8 +55,6 @@ pub(crate) struct TokenCache<T> {
 #[derive(Debug)]
 struct CacheState<T> {
     entry: Option<CacheEntry<T>>,
-    /// The task of the most recent spawned fetch, aborted on drop
-    task: Option<AbortHandle>,
     /// When we last started a fetch
     last_attempt: Instant,
     /// Whether there is a fetch in progress, cleared by [`FetchGuard`]
@@ -68,17 +65,8 @@ impl<T> Default for CacheState<T> {
     fn default() -> Self {
         Self {
             entry: Default::default(),
-            task: Default::default(),
             last_attempt: Instant::now(),
             in_progress: false,
-        }
-    }
-}
-
-impl<T> Drop for CacheState<T> {
-    fn drop(&mut self) {
-        if let Some(task) = &self.task {
-            task.abort();
         }
     }
 }
@@ -101,8 +89,6 @@ impl<T> CacheState<T> {
 /// on panic or cancellation
 ///
 /// This locks the cache, and so must not be dropped whilst holding the lock
-///
-/// Uses a weak reference so that dropping the [`TokenCache`] aborts the fetch
 struct FetchGuard<T>(Weak<watch::Sender<CacheState<T>>>);
 
 impl<T> Drop for FetchGuard<T> {
@@ -246,10 +232,15 @@ impl<T: Clone + Send + Sync + 'static> TokenCache<T> {
 
         match Handle::try_current() {
             Ok(handle) => {
-                let task = handle.spawn(fetch);
-                self.cache.send_if_modified(|state| {
-                    state.task = Some(task.abort_handle());
-                    false
+                let mut closed = self.cache.subscribe();
+                let task = handle.spawn(async move {
+                    tokio::select! {
+                        result = fetch => result,
+                        _ = closed.wait_for(|_| false) => Err(crate::Error::Generic {
+                            store: "TokenCache",
+                            source: "token cache dropped".into(),
+                        }),
+                    }
                 });
                 Either::Left(async move { task.await? })
             }
