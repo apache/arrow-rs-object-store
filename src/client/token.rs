@@ -17,13 +17,11 @@
 
 use crate::Result;
 use futures_util::future::Either;
-use parking_lot::RwLock;
 use std::future::Future;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
-use tokio::sync::Notify;
+use tokio::sync::watch;
 use tokio::task::AbortHandle;
 
 /// How long before `min_ttl` to refresh a token eagerly
@@ -50,7 +48,7 @@ pub(crate) struct TemporaryToken<T> {
 /// buffered stream. Without a runtime such a caller will block others needing a new token.
 #[derive(Debug)]
 pub(crate) struct TokenCache<T> {
-    cache: Arc<RwLock<CacheState<T>>>,
+    cache: Arc<watch::Sender<CacheState<T>>>,
     min_ttl: Duration,
     fetch_backoff: Duration,
 }
@@ -58,18 +56,21 @@ pub(crate) struct TokenCache<T> {
 #[derive(Debug)]
 struct CacheState<T> {
     entry: Option<CacheEntry<T>>,
-    /// The most recent fetch, which may have finished, failed or been cancelled
-    fetch: Option<Arc<InFlight>>,
     /// The task of the most recent spawned fetch, aborted on drop
     task: Option<AbortHandle>,
+    /// When we last started a fetch
+    last_attempt: Instant,
+    /// Whether there is a fetch in progress, cleared by [`FetchGuard`]
+    in_progress: bool,
 }
 
 impl<T> Default for CacheState<T> {
     fn default() -> Self {
         Self {
             entry: Default::default(),
-            fetch: Default::default(),
             task: Default::default(),
+            last_attempt: Instant::now(),
+            in_progress: false,
         }
     }
 }
@@ -83,43 +84,32 @@ impl<T> Drop for CacheState<T> {
 }
 
 impl<T> CacheState<T> {
-    /// Returns the fetch in progress, if any
-    fn fetch_in_progress(&self) -> Option<&Arc<InFlight>> {
-        let fetch = self.fetch.as_ref()?;
-        if fetch.finished.load(Ordering::Acquire) {
-            return None;
+    /// Claim the right to start a fetch, returning false if there is already one in progress
+    ///
+    /// If this returns true the caller must then call [`TokenCache::start_fetch`]
+    fn try_claim_fetch(&mut self) -> bool {
+        if self.in_progress {
+            return false;
         }
-        Some(fetch)
+        self.in_progress = true;
+        self.last_attempt = Instant::now();
+        true
     }
 }
 
-/// Tracks whether a fetch is in progress
-#[derive(Debug, Default)]
-struct InFlight {
-    finished: AtomicBool,
-    notify: Notify,
-}
+/// Clears [`CacheState::in_progress`] and wakes any waiting callers on drop, including
+/// on panic or cancellation
+///
+/// This locks the cache, and so must not be dropped whilst holding the lock
+///
+/// Uses a weak reference so that dropping the [`TokenCache`] aborts the fetch
+struct FetchGuard<T>(Weak<watch::Sender<CacheState<T>>>);
 
-impl InFlight {
-    /// Wait for the fetch to finish, fail or be cancelled
-    async fn wait(&self) {
-        // This must be created before checking `finished`, so that a notification
-        // sent between the two isn't missed
-        let notified = self.notify.notified();
-        if !self.finished.load(Ordering::Acquire) {
-            notified.await;
-        }
-    }
-}
-
-/// Marks a fetch as finished on drop, including on panic or cancellation
-struct FinishGuard(Arc<InFlight>);
-
-impl Drop for FinishGuard {
+impl<T> Drop for FetchGuard<T> {
     fn drop(&mut self) {
-        // This must be set before notifying, so that it is visible to woken callers
-        self.0.finished.store(true, Ordering::Release);
-        self.0.notify.notify_waiters();
+        if let Some(cache) = self.0.upgrade() {
+            cache.send_modify(|state| state.in_progress = false);
+        }
     }
 }
 
@@ -127,14 +117,12 @@ impl Drop for FinishGuard {
 struct CacheEntry<T> {
     token: TemporaryToken<T>,
     fetched_at: Instant,
-    /// When we last fetched, or started an eager refresh of, this token
-    last_attempt: Instant,
 }
 
 impl<T> Default for TokenCache<T> {
     fn default() -> Self {
         Self {
-            cache: Default::default(),
+            cache: Arc::new(watch::channel(CacheState::default()).0),
             min_ttl: Duration::from_secs(300),
             // How long to wait before re-attempting a token fetch after receiving one that
             // is still within the min-ttl
@@ -160,7 +148,7 @@ impl<T: Clone + Send + Sync + 'static> TokenCache<T> {
         Fut: Future<Output = Result<TemporaryToken<T>>> + Send + 'static,
     {
         {
-            let state = self.cache.read();
+            let state = self.cache.borrow();
             if let Some(token) = self.get_cached(&state) {
                 // Check this here to avoid acquiring a write lock unless necessary
                 let should_refresh = self.should_refresh(&state);
@@ -173,23 +161,30 @@ impl<T: Clone + Send + Sync + 'static> TokenCache<T> {
             }
         }
 
-        let fetch = loop {
-            let in_progress = {
-                let mut state = self.cache.write();
-                if let Some(token) = self.get_cached(&state) {
-                    // Refresh race
-                    return Ok(token);
-                }
+        // This must be created before checking the state, so that a change made between
+        // checking it and waiting isn't missed
+        let mut changes = self.cache.subscribe();
+        loop {
+            let mut cached = None;
+            let mut claimed = false;
+            self.cache.send_if_modified(|state| {
+                cached = self.get_cached(state);
+                claimed = cached.is_none() && state.try_claim_fetch();
+                false // Nothing to wake waiting callers for
+            });
 
-                match state.fetch_in_progress() {
-                    Some(fetch) => Arc::clone(fetch),
-                    None => break self.start_fetch(&mut state, f),
-                }
-            };
-            in_progress.wait().await;
-        };
+            if let Some(token) = cached {
+                // Refresh race
+                return Ok(token);
+            }
+            if claimed {
+                break;
+            }
+            // This can't fail as we hold a reference to the sender
+            let _ = changes.changed().await;
+        }
 
-        fetch.await
+        self.start_fetch(f).await
     }
 
     /// Returns the cached token if usable
@@ -207,14 +202,14 @@ impl<T: Clone + Send + Sync + 'static> TokenCache<T> {
 
     /// Returns true if the cached token should be eagerly refreshed
     fn should_refresh(&self, state: &CacheState<T>) -> bool {
-        state.entry.as_ref().is_some_and(|entry| {
-            // Limit how often we refresh, in case tokens are short-lived or refreshes are failing
-            entry.last_attempt.elapsed() > REFRESH_TTL
-                && entry.token.expiry.is_some_and(|expiry| {
+        // Limit how often we refresh, in case tokens are short-lived or refreshes are failing
+        state.last_attempt.elapsed() > REFRESH_TTL
+            && state.entry.as_ref().is_some_and(|entry| {
+                entry.token.expiry.is_some_and(|expiry| {
                     let ttl = expiry.saturating_duration_since(Instant::now());
                     ttl < self.min_ttl + REFRESH_TTL
                 })
-        })
+            })
     }
 
     /// Start a new fetch, which updates the cache on completion
@@ -222,43 +217,40 @@ impl<T: Clone + Send + Sync + 'static> TokenCache<T> {
     /// This is spawned if there is a tokio runtime, in which case the returned future only waits
     /// for the result and can be dropped, otherwise it must be polled to perform the fetch
     ///
-    /// There must not already be a fetch in progress
-    fn start_fetch<F, Fut>(
-        &self,
-        state: &mut CacheState<T>,
-        f: F,
-    ) -> impl Future<Output = Result<T>> + Send + use<T, F, Fut>
+    /// The caller must have called [`CacheState::try_claim_fetch`], and released the lock as spawning
+    /// onto a runtime that is shutting down drops the future, and therefore [`FetchGuard`], inline
+    fn start_fetch<F, Fut>(&self, f: F) -> impl Future<Output = Result<T>> + Send + use<T, F, Fut>
     where
         F: FnOnce() -> Fut + Send,
         Fut: Future<Output = Result<TemporaryToken<T>>> + Send + 'static,
     {
+        // This must be created before calling `f`, in case it panics
+        let guard = FetchGuard(Arc::downgrade(&self.cache));
         let fut = f();
-        let in_flight = Arc::new(InFlight::default());
-        let done = FinishGuard(Arc::clone(&in_flight));
-        // Use a weak reference so that dropping the TokenCache aborts the fetch
-        let cache = Arc::downgrade(&self.cache);
         let fetch = async move {
             let result = fut.await;
             if let Ok(token) = &result
-                && let Some(cache) = cache.upgrade()
+                && let Some(cache) = guard.0.upgrade()
             {
-                let now = Instant::now();
-                cache.write().entry = Some(CacheEntry {
-                    token: token.clone(),
-                    fetched_at: now,
-                    last_attempt: now,
+                cache.send_if_modified(|state| {
+                    state.entry = Some(CacheEntry {
+                        token: token.clone(),
+                        fetched_at: Instant::now(),
+                    });
+                    false // Dropping the guard will wake waiting callers
                 });
             }
-            // Only wake waiters once the token has been updated
-            drop(done);
+            drop(guard);
             result.map(|token| token.token)
         };
 
-        state.fetch = Some(in_flight);
         match Handle::try_current() {
             Ok(handle) => {
                 let task = handle.spawn(fetch);
-                state.task = Some(task.abort_handle());
+                self.cache.send_if_modified(|state| {
+                    state.task = Some(task.abort_handle());
+                    false
+                });
                 Either::Left(async move { task.await? })
             }
             Err(_) => Either::Right(fetch),
@@ -278,19 +270,18 @@ impl<T: Clone + Send + Sync + 'static> TokenCache<T> {
             return;
         }
 
-        let mut state = self.cache.write();
-        if state.fetch_in_progress().is_some() || !self.should_refresh(&state) {
-            // Refresh race
-            return;
-        }
+        let mut claimed = false;
+        self.cache.send_if_modified(|state| {
+            // Check again in case of a refresh race
+            claimed = self.should_refresh(state) && state.try_claim_fetch();
+            false // Nothing to wake waiting callers for
+        });
 
-        if let Some(entry) = &mut state.entry {
-            entry.last_attempt = Instant::now();
+        if claimed {
+            // Detach the task, discarding any error as the cached token is still usable. If the
+            // problem persists it will be returned by a foreground fetch
+            drop(self.start_fetch(f));
         }
-
-        // Detach the task, discarding any error as the cached token is still usable. If the
-        // problem persists it will be returned by a foreground fetch
-        drop(self.start_fetch(&mut state, f));
     }
 }
 
@@ -300,7 +291,8 @@ mod test {
     use crate::Error;
     use futures_util::FutureExt;
     use futures_util::future::BoxFuture;
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use tokio::sync::Notify;
 
     // Helper function to create a token with a specific expiry duration from now
     fn create_token(expiry_duration: Option<Duration>) -> TemporaryToken<String> {
@@ -373,18 +365,21 @@ mod test {
         let cache = TokenCache::default();
         let ttl = cache.min_ttl + REFRESH_TTL / 2;
         let fetched_at = Instant::now() - REFRESH_TTL * 2;
-        cache.cache.write().entry = Some(CacheEntry {
-            token: token("old", ttl),
-            fetched_at,
-            last_attempt: fetched_at,
+        cache.cache.send_modify(|state| {
+            state.last_attempt = fetched_at;
+            state.entry = Some(CacheEntry {
+                token: token("old", ttl),
+                fetched_at,
+            });
         });
         cache
     }
 
     /// Make the cached token unusable
     fn expire(cache: &TokenCache<String>) {
-        let mut guard = cache.cache.write();
-        guard.entry.as_mut().unwrap().token.expiry = Some(Instant::now());
+        cache.cache.send_modify(|state| {
+            state.entry.as_mut().unwrap().token.expiry = Some(Instant::now());
+        });
     }
 
     /// Panics when called, as opposed to when polled, as the latter would be caught by tokio
@@ -401,8 +396,8 @@ mod test {
 
     /// Wait for the background refresh to complete
     async fn join_refresh(cache: &TokenCache<String>) {
-        let fetch = cache.cache.read().fetch.clone();
-        fetch.unwrap().wait().await;
+        let mut changes = cache.cache.subscribe();
+        changes.wait_for(|state| !state.in_progress).await.unwrap();
     }
 
     #[tokio::test]
@@ -420,11 +415,9 @@ mod test {
         assert_eq!(cache.get_or_insert_with(fetch).await.unwrap(), "old");
 
         // Should not start another refresh whilst one is in progress
-        {
-            let mut state = cache.cache.write();
-            let entry = state.entry.as_mut().unwrap();
-            entry.last_attempt = entry.fetched_at;
-        }
+        cache.cache.send_modify(|state| {
+            state.last_attempt = state.entry.as_ref().unwrap().fetched_at;
+        });
         let token = cache.get_or_insert_with(unexpected_fetch).await.unwrap();
         assert_eq!(token, "old");
 
@@ -615,5 +608,46 @@ mod test {
         let second =
             b.block_on(async { tokio::time::timeout(Duration::from_secs(5), second).await });
         assert_eq!(second.unwrap().unwrap(), "new");
+    }
+
+    #[test]
+    fn test_spawn_after_shutdown() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        drop(runtime);
+
+        // Spawning drops the fetch inline, which should not deadlock
+        let cache = TokenCache::default();
+        let fetch = || async { Ok(token("new", Duration::from_secs(3600))) };
+        let guard = handle.enter();
+        let result = futures_executor::block_on(cache.get_or_insert_with(fetch));
+        assert!(matches!(result.unwrap_err(), Error::JoinError { .. }));
+        drop(guard);
+
+        // Should not leave the fetch marked as in progress
+        let result = futures_executor::block_on(cache.get_or_insert_with(fetch));
+        assert_eq!(result.unwrap(), "new");
+    }
+
+    #[tokio::test]
+    async fn test_racing_callers() {
+        let cache = TokenCache::default();
+        let count = AtomicU32::new(0);
+        let fetch = || {
+            count.fetch_add(1, Ordering::SeqCst);
+            async {
+                tokio::task::yield_now().await;
+                Ok(token("new", Duration::from_secs(3600)))
+            }
+        };
+
+        // Only one of the callers should perform a fetch
+        let callers = (0..10).map(|_| cache.get_or_insert_with(fetch));
+        for token in futures_util::future::join_all(callers).await {
+            assert_eq!(token.unwrap(), "new");
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 }
