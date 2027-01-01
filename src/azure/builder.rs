@@ -166,6 +166,10 @@ pub struct MicrosoftAzureBuilder {
     use_emulator: ConfigValue<bool>,
     /// Storage endpoint
     endpoint: Option<String>,
+    /// Set when the parsed URL explicitly references a DFS host (e.g. `*.dfs.core.windows.net`)
+    use_dfs: bool,
+    #[cfg(test)]
+    dfs_endpoint: Option<String>,
     /// Msi endpoint for acquiring managed identity token
     msi_endpoint: Option<String>,
     /// Object id for use with managed identity authentication
@@ -719,7 +723,11 @@ impl MicrosoftAzureBuilder {
         };
 
         match parsed.scheme() {
-            "adl" | "azure" => self.container_name = Some(validate(host)?),
+            "adl" => {
+                self.container_name = Some(validate(host)?);
+                self.use_dfs = true;
+            }
+            "azure" => self.container_name = Some(validate(host)?),
             "az" | "abfs" | "abfss" => {
                 // abfs(s) might refer to the fsspec convention abfs://<container>/<path>
                 // or the convention for the hadoop driver abfs[s]://<file_system>@<account_name>.dfs.core.windows.net/<path>
@@ -740,18 +748,23 @@ impl MicrosoftAzureBuilder {
 
                             self.container_name = Some(validate(parsed.username())?);
                             self.use_fabric_endpoint = true.into();
+                            self.use_dfs = rest.contains(".dfs.");
                         }
 
-                        Some((a, "dfs.core.windows.net")) | Some((a, "blob.core.windows.net")) => {
+                        Some((a, sub @ ("dfs.core.windows.net" | "blob.core.windows.net"))) => {
                             self.account_name = Some(validate(a)?);
                             self.container_name = Some(validate(parsed.username())?);
+                            self.use_dfs = sub.starts_with("dfs.");
                         }
 
-                        Some((a, "dfs.fabric.microsoft.com"))
-                        | Some((a, "blob.fabric.microsoft.com")) => {
+                        Some((
+                            a,
+                            sub @ ("dfs.fabric.microsoft.com" | "blob.fabric.microsoft.com"),
+                        )) => {
                             self.account_name = Some(validate(a)?);
                             self.container_name = Some(validate(parsed.username())?);
                             self.use_fabric_endpoint = true.into();
+                            self.use_dfs = sub.starts_with("dfs.");
                         }
                         _ => return Err(Error::UrlNotRecognised { url: url.into() }.into()),
                     }
@@ -780,9 +793,10 @@ impl MicrosoftAzureBuilder {
                     }
 
                     self.use_fabric_endpoint = true.into();
+                    self.use_dfs = rest.contains(".dfs.");
                 }
 
-                Some((a, "dfs.core.windows.net")) | Some((a, "blob.core.windows.net")) => {
+                Some((a, sub @ ("dfs.core.windows.net" | "blob.core.windows.net"))) => {
                     self.account_name = Some(validate(a)?);
                     let container = parsed.path_segments().unwrap().next().expect(
                         "iterator always contains at least one string (which may be empty)",
@@ -790,8 +804,9 @@ impl MicrosoftAzureBuilder {
                     if !container.is_empty() {
                         self.container_name = Some(validate(container)?);
                     }
+                    self.use_dfs = sub.starts_with("dfs.");
                 }
-                Some((a, "dfs.fabric.microsoft.com")) | Some((a, "blob.fabric.microsoft.com")) => {
+                Some((a, sub @ ("dfs.fabric.microsoft.com" | "blob.fabric.microsoft.com"))) => {
                     self.account_name = Some(validate(a)?);
                     // Attempt to infer the container name from the URL
                     // - https://onelake.dfs.fabric.microsoft.com/<workspaceGUID>/<itemGUID>/Files/test.csv
@@ -805,6 +820,7 @@ impl MicrosoftAzureBuilder {
                         self.container_name = Some(workspace.to_string())
                     }
                     self.use_fabric_endpoint = true.into();
+                    self.use_dfs = sub.starts_with("dfs.");
                 }
                 _ => return Err(Error::UrlNotRecognised { url: url.into() }.into()),
             },
@@ -903,6 +919,12 @@ impl MicrosoftAzureBuilder {
     /// [`Self::with_allow_http`].
     pub fn with_endpoint(mut self, endpoint: String) -> Self {
         self.endpoint = Some(endpoint);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_dfs_endpoint(mut self, dfs_endpoint: impl Into<String>) -> Self {
+        self.dfs_endpoint = Some(dfs_endpoint.into());
         self
     }
 
@@ -1241,6 +1263,7 @@ impl MicrosoftAzureBuilder {
 
         let http = http_connector(self.http_connector.take())?;
 
+        let custom_endpoint = self.endpoint.is_some();
         let (is_emulator, storage_url, auth, account) = if self.use_emulator.get()? {
             let account_name = self
                 .account_name
@@ -1322,6 +1345,32 @@ impl MicrosoftAzureBuilder {
                 },
             )?;
 
+        #[cfg(test)]
+        let test_dfs = self.dfs_endpoint.take();
+        #[cfg(not(test))]
+        let test_dfs: Option<String> = None;
+
+        let dfs_service = if is_emulator {
+            None
+        } else if let Some(dfs_url) = test_dfs {
+            Some(
+                Url::parse(&dfs_url).map_err(|source| Error::UnableToParseUrl {
+                    url: dfs_url,
+                    source,
+                })?,
+            )
+        } else if self.use_dfs && storage_url.host_str().is_some_and(|h| h.contains(".dfs.")) {
+            Some(storage_url.clone())
+        } else if self.use_dfs && !custom_endpoint {
+            let raw = match self.use_fabric_endpoint.get()? {
+                true => format!("https://{account}.dfs.fabric.microsoft.com"),
+                false => format!("https://{account}.dfs.core.windows.net"),
+            };
+            Some(Url::parse(&raw).map_err(|source| Error::UnableToParseUrl { url: raw, source })?)
+        } else {
+            None
+        };
+
         let config = AzureConfig {
             account,
             is_emulator,
@@ -1331,6 +1380,8 @@ impl MicrosoftAzureBuilder {
             retry_config: self.retry_config,
             client_options: self.client_options,
             service: storage_url,
+            dfs_supported: std::sync::atomic::AtomicBool::new(dfs_service.is_some()),
+            dfs_service,
             credentials: auth,
             crypto: self.crypto,
             encryption_headers,

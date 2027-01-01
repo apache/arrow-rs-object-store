@@ -28,8 +28,8 @@
 //!
 use crate::{
     CopyMode, CopyOptions, Error, GetOptions, GetResult, ListResult, MultipartId, MultipartUpload,
-    ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
-    UploadPart,
+    ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, RenameOptions, RenameTargetMode, Result, UploadPart,
     multipart::{MultipartStore, PartId},
     path::Path,
     signer::Signer,
@@ -185,6 +185,36 @@ impl ObjectStore for MicrosoftAzure {
             CopyMode::Overwrite => self.client.copy_request(from, to, true).await,
             CopyMode::Create => self.client.copy_request(from, to, false).await,
         }
+    }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> Result<()> {
+        let RenameOptions {
+            target_mode,
+            extensions,
+        } = options;
+        let overwrite = matches!(target_mode, RenameTargetMode::Overwrite);
+        if self
+            .client
+            .try_dfs_rename(from, to, overwrite, extensions.clone())
+            .await?
+        {
+            return Ok(());
+        }
+
+        let copy_mode = match target_mode {
+            RenameTargetMode::Overwrite => CopyMode::Overwrite,
+            RenameTargetMode::Create => CopyMode::Create,
+        };
+        self.copy_opts(
+            from,
+            to,
+            CopyOptions {
+                mode: copy_mode,
+                extensions,
+            },
+        )
+        .await?;
+        self.delete(from).await
     }
 }
 
@@ -708,5 +738,177 @@ mod tests {
             builder.get_config_value(&AzureConfigKey::Token).unwrap(),
             azure_storage_token
         );
+    }
+
+    #[test]
+    fn test_dfs_endpoint_detection() {
+        let dfs = MicrosoftAzureBuilder::new()
+            .with_url("abfss://fs@myacct.dfs.core.windows.net/data")
+            .with_skip_signature(true)
+            .build()
+            .unwrap();
+        assert_eq!(
+            dfs.client.config().dfs_service.as_ref().map(Url::as_str),
+            Some("https://myacct.dfs.core.windows.net/")
+        );
+        assert!(dfs.client.config().dfs_enabled());
+
+        let blob = MicrosoftAzureBuilder::new()
+            .with_url("https://myacct.blob.core.windows.net/fs")
+            .with_skip_signature(true)
+            .build()
+            .unwrap();
+        assert!(blob.client.config().dfs_service.is_none());
+
+        let custom_proxy = MicrosoftAzureBuilder::new()
+            .with_url("abfss://fs@myacct.dfs.core.windows.net/data")
+            .with_endpoint("https://proxy.internal".to_string())
+            .with_skip_signature(true)
+            .build()
+            .unwrap();
+        assert!(custom_proxy.client.config().dfs_service.is_none());
+
+        let emu = MicrosoftAzureBuilder::new()
+            .with_use_emulator(true)
+            .with_container_name("fs")
+            .with_dfs_endpoint("http://127.0.0.1:10000")
+            .build()
+            .unwrap();
+        assert!(emu.client.config().dfs_service.is_none());
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn test_dfs_rename_and_flat_fallback() {
+        use crate::client::mock_server::MockServer;
+        use http::{Response, StatusCode};
+
+        let push_blob_fallback = |srv: &MockServer, expect_if_none_match: bool| {
+            srv.push_fn(move |req| {
+                assert_eq!(req.method(), Method::PUT);
+                assert!(req.headers().contains_key("x-ms-copy-source"));
+                if expect_if_none_match {
+                    assert_eq!(req.headers().get("if-none-match").unwrap(), "*");
+                }
+                Response::builder()
+                    .status(StatusCode::ACCEPTED)
+                    .body(String::new())
+                    .unwrap()
+            });
+            srv.push_fn(|req| {
+                assert_eq!(req.method(), Method::POST);
+                assert!(req.uri().query().unwrap().contains("comp=batch"));
+                let body = concat!(
+                    "--batchresp\r\n",
+                    "Content-Type: application/http\r\n",
+                    "Content-ID: 0\r\n\r\n",
+                    "HTTP/1.1 202 Accepted\r\n\r\n",
+                    "--batchresp--\r\n"
+                );
+                Response::builder()
+                    .status(StatusCode::ACCEPTED)
+                    .header("content-type", "multipart/mixed; boundary=batchresp")
+                    .body(body.to_string())
+                    .unwrap()
+            });
+        };
+
+        let blob_srv = MockServer::new().await;
+        let dfs_srv = MockServer::new().await;
+        let store = MicrosoftAzureBuilder::new()
+            .with_account("acct")
+            .with_container_name("fs")
+            .with_endpoint(blob_srv.url().to_string())
+            .with_dfs_endpoint(dfs_srv.url().to_string())
+            .with_allow_http(true)
+            .with_skip_signature(true)
+            .build()
+            .unwrap();
+
+        // 1. Atomic rename_if_not_exists -> PUT with x-ms-rename-source & If-None-Match: *
+        dfs_srv.push_fn(|req| {
+            assert_eq!(req.method(), Method::PUT);
+            assert_eq!(req.uri().path(), "/fs/dir/dst.parquet");
+            assert_eq!(
+                req.headers().get("x-ms-rename-source").unwrap(),
+                "/fs/dir/src%201.parquet"
+            );
+            assert_eq!(req.headers().get("if-none-match").unwrap(), "*");
+            Response::builder()
+                .status(StatusCode::CREATED)
+                .body(String::new())
+                .unwrap()
+        });
+        store
+            .rename_if_not_exists(
+                &Path::from("dir/src 1.parquet"),
+                &Path::from("dir/dst.parquet"),
+            )
+            .await
+            .unwrap();
+
+        // 2. 409 Conflict -> Error::AlreadyExists
+        dfs_srv.push_fn(|_| {
+            Response::builder()
+                .status(StatusCode::CONFLICT)
+                .body(r#"{"error":{"code":"PathAlreadyExists"}}"#.to_string())
+                .unwrap()
+        });
+        let err = store
+            .rename_if_not_exists(&Path::from("a"), &Path::from("b"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::AlreadyExists { .. }), "got {err:?}");
+
+        // 3. 404 SourcePathNotFound -> Error::NotFound
+        dfs_srv.push_fn(|_| {
+            Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(r#"{"error":{"code":"SourcePathNotFound"}}"#.to_string())
+                .unwrap()
+        });
+        let err = store
+            .rename(&Path::from("missing"), &Path::from("b"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::NotFound { .. }), "got {err:?}");
+
+        // 4. 404 RenameDestinationParentPathNotFound -> Blob fallback without disabling DFS
+        dfs_srv.push_fn(|_| {
+            Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(r#"{"error":{"code":"RenameDestinationParentPathNotFound"}}"#.to_string())
+                .unwrap()
+        });
+        push_blob_fallback(&blob_srv, true);
+        store
+            .rename_if_not_exists(&Path::from("dir/a"), &Path::from("new_parent/b"))
+            .await
+            .unwrap();
+        assert!(store.client.config().dfs_enabled());
+
+        // 5. Flat account 400 EndpointUnsupportedAccountFeatures -> sticky Blob fallback
+        dfs_srv.push_fn(|_| {
+            Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(r#"{"error":{"code":"EndpointUnsupportedAccountFeatures"}}"#.to_string())
+                .unwrap()
+        });
+        push_blob_fallback(&blob_srv, true);
+        store
+            .rename_if_not_exists(&Path::from("x"), &Path::from("y"))
+            .await
+            .unwrap();
+        assert!(!store.client.config().dfs_enabled());
+
+        // 6. Subsequent rename skips DFS completely (dfs_srv queue is empty)
+        push_blob_fallback(&blob_srv, false);
+        store
+            .rename(&Path::from("x2"), &Path::from("y2"))
+            .await
+            .unwrap();
+
+        blob_srv.shutdown().await;
+        dfs_srv.shutdown().await;
     }
 }
