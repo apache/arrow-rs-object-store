@@ -347,6 +347,7 @@ impl BufWriter {
         let buffer = std::mem::take(buffer);
         let path = std::mem::take(path);
         let opts = PutMultipartOptions {
+            mode: Default::default(),
             attributes: self.attributes.take().unwrap_or_default(),
             tags: self.tags.take().unwrap_or_default(),
             extensions: self.extensions.take().unwrap_or_default(),
