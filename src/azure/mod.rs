@@ -619,6 +619,38 @@ mod tests {
         encrypted.delete(&path).await.unwrap();
     }
 
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn azure_sas_clock_skew_applies_to_signed_urls() {
+        let builder = MicrosoftAzureBuilder::new()
+            .with_account("testaccount")
+            .with_container_name("testcontainer")
+            .with_access_key(BASE64_STANDARD.encode([7_u8; 32]))
+            .with_config("azure_sas_clock_skew".parse().unwrap(), "1m");
+        assert_eq!(
+            builder
+                .get_config_value(&AzureConfigKey::SasClockSkew)
+                .as_deref(),
+            Some("1m")
+        );
+        let store = builder.build().unwrap();
+        let ttl = Duration::from_secs(3600);
+        let before = chrono::Utc::now().timestamp();
+        let url = store
+            .signed_url(Method::PUT, &Path::from("file"), ttl)
+            .await
+            .unwrap();
+        let after = chrono::Utc::now().timestamp();
+        let timestamp = |key| {
+            let value = url.query_pairs().find(|(k, _)| k == key).unwrap().1;
+            chrono::DateTime::parse_from_rfc3339(&value)
+                .unwrap()
+                .timestamp()
+        };
+        assert!((before - 60..=after - 60).contains(&timestamp("st")));
+        assert!((before + 3600..=after + 3600).contains(&timestamp("se")));
+    }
+
     #[tokio::test]
     async fn azure_signed_url_rejects_cpk_configuration() {
         let store = MicrosoftAzureBuilder::new()

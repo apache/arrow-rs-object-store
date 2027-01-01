@@ -22,12 +22,13 @@ use crate::azure::credential::{
 };
 use crate::azure::{AzureCredential, AzureCredentialProvider, MicrosoftAzure, STORE};
 use crate::client::{CryptoProvider, HttpConnector, TokenCredentialProvider, http_connector};
-use crate::config::ConfigValue;
+use crate::config::{ConfigValue, fmt_duration};
 use crate::{ClientConfigKey, ClientOptions, Result, RetryConfig, StaticCredentialProvider};
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 use url::Url;
 
 /// The well-known account used by Azurite and the legacy Azure Storage Emulator.
@@ -192,6 +193,7 @@ pub struct MicrosoftAzureBuilder {
     use_fabric_endpoint: ConfigValue<bool>,
     /// When set to true, skips tagging objects
     disable_tagging: ConfigValue<bool>,
+    sas_clock_skew: ConfigValue<Duration>,
     /// Fabric token service url
     fabric_token_service_url: Option<String>,
     /// Fabric workload host
@@ -378,6 +380,14 @@ pub enum AzureConfigKey {
     /// - `disable_tagging`
     DisableTagging,
 
+    /// Allow for clock skew when generating Azure SAS URLs.
+    /// See [`MicrosoftAzureBuilder::with_sas_clock_skew`].
+    ///
+    /// Supported keys:
+    /// - `azure_sas_clock_skew`
+    /// - `sas_clock_skew`
+    SasClockSkew,
+
     /// Fabric token service url
     ///
     /// Supported keys:
@@ -460,6 +470,7 @@ impl AsRef<str> for AzureConfigKey {
             Self::SkipSignature => "azure_skip_signature",
             Self::ContainerName => "azure_container_name",
             Self::DisableTagging => "azure_disable_tagging",
+            Self::SasClockSkew => "azure_sas_clock_skew",
             Self::FabricTokenServiceUrl => "azure_fabric_token_service_url",
             Self::FabricWorkloadHost => "azure_fabric_workload_host",
             Self::FabricSessionToken => "azure_fabric_session_token",
@@ -514,6 +525,7 @@ impl FromStr for AzureConfigKey {
             "azure_skip_signature" | "skip_signature" => Ok(Self::SkipSignature),
             "azure_container_name" | "container_name" => Ok(Self::ContainerName),
             "azure_disable_tagging" | "disable_tagging" => Ok(Self::DisableTagging),
+            "azure_sas_clock_skew" | "sas_clock_skew" => Ok(Self::SasClockSkew),
             "azure_fabric_token_service_url" | "fabric_token_service_url" => {
                 Ok(Self::FabricTokenServiceUrl)
             }
@@ -643,6 +655,7 @@ impl MicrosoftAzureBuilder {
             }
             AzureConfigKey::ContainerName => self.container_name = Some(value.into()),
             AzureConfigKey::DisableTagging => self.disable_tagging.parse(value),
+            AzureConfigKey::SasClockSkew => self.sas_clock_skew.parse(value),
             AzureConfigKey::FabricTokenServiceUrl => {
                 self.fabric_token_service_url = Some(value.into())
             }
@@ -690,6 +703,7 @@ impl MicrosoftAzureBuilder {
             AzureConfigKey::Client(key) => self.client_options.get_config_value(key),
             AzureConfigKey::ContainerName => self.container_name.clone(),
             AzureConfigKey::DisableTagging => Some(self.disable_tagging.to_string()),
+            AzureConfigKey::SasClockSkew => Some(fmt_duration(&self.sas_clock_skew)),
             AzureConfigKey::FabricTokenServiceUrl => self.fabric_token_service_url.clone(),
             AzureConfigKey::FabricWorkloadHost => self.fabric_workload_host.clone(),
             AzureConfigKey::FabricSessionToken => self.fabric_session_token.clone(),
@@ -1012,6 +1026,17 @@ impl MicrosoftAzureBuilder {
         self
     }
 
+    /// Backdate the start of generated SAS URLs and user delegation keys to
+    /// accommodate a service clock behind the client. Defaults to zero.
+    ///
+    /// Expiry remains relative to the current time. Allow for the additional
+    /// signed interval in any storage account SAS expiration policy. The offset
+    /// is capped at 15 minutes and reduced near the seven-day delegation limit.
+    pub fn with_sas_clock_skew(mut self, skew: Duration) -> Self {
+        self.sas_clock_skew = skew.into();
+        self
+    }
+
     /// If set to `true` will ignore any tags provided to put_opts
     pub fn with_disable_tagging(mut self, ignore: bool) -> Self {
         self.disable_tagging = ignore.into();
@@ -1328,6 +1353,7 @@ impl MicrosoftAzureBuilder {
             skip_signature: self.skip_signature.get()?,
             container,
             disable_tagging: self.disable_tagging.get()?,
+            sas_clock_skew: self.sas_clock_skew.get()?,
             retry_config: self.retry_config,
             client_options: self.client_options,
             service: storage_url,
