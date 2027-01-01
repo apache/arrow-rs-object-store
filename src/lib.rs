@@ -173,22 +173,22 @@
 //! # List objects
 //!
 //! Use the [`ObjectStore::list`] method to iterate over objects in
-//! remote storage or files in the local filesystem:
+//! remote storage or files in the local filesystem.
 //!
-//! ```ignore-wasm32
-//! # use object_store::local::LocalFileSystem;
+//! The examples below use `todo!()` as a placeholder for constructing an
+//! [`ObjectStore`]; see
+//! [Available `ObjectStore` Implementations](#available-objectstore-implementations)
+//! and [Configuration System](#configuration-system) above for ways to create one.
+//!
+//! ```
 //! # use std::sync::Arc;
 //! # use object_store::{path::Path, ObjectStore};
 //! # use futures_util::stream::StreamExt;
-//! # // use LocalFileSystem for example
-//! # fn get_object_store() -> Arc<dyn ObjectStore> {
-//! #   Arc::new(LocalFileSystem::new())
-//! # }
 //! #
 //! # async fn example() {
 //! #
-//! // create an ObjectStore
-//! let object_store: Arc<dyn ObjectStore> = get_object_store();
+//! // Replace with an ObjectStore implementation (see "Configuration System" above)
+//! let object_store: Arc<dyn ObjectStore> = todo!();
 //!
 //! // Recursively list all files below the 'data' path.
 //! // 1. On AWS S3 this would be the 'data/' prefix
@@ -219,20 +219,16 @@
 //! Use the [`ObjectStoreExt::get`] / [`ObjectStore::get_opts`] method to fetch the data bytes
 //! from remote storage or files in the local filesystem as a stream.
 //!
-//! ```ignore-wasm32
+//! ```
 //! # use futures_util::TryStreamExt;
-//! # use object_store::local::LocalFileSystem;
 //! # use std::sync::Arc;
-//! #  use bytes::Bytes;
+//! # use bytes::Bytes;
 //! # use object_store::{path::Path, ObjectStore, ObjectStoreExt, GetResult};
-//! # fn get_object_store() -> Arc<dyn ObjectStore> {
-//! #   Arc::new(LocalFileSystem::new())
-//! # }
 //! #
 //! # async fn example() {
 //! #
-//! // Create an ObjectStore
-//! let object_store: Arc<dyn ObjectStore> = get_object_store();
+//! // Replace with an ObjectStore implementation (see "Configuration System" above)
+//! let object_store: Arc<dyn ObjectStore> = todo!();
 //!
 //! // Retrieve a specific file
 //! let path = Path::from("data/file01.parquet");
@@ -269,17 +265,14 @@
 //! To upload large objects without buffering them entirely in [`PutPayload`],
 //! see [Multipart Upload](#multipart-upload) below.
 //!
-//! ```ignore-wasm32
-//! # use object_store::local::LocalFileSystem;
+//! ```
 //! # use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 //! # use std::sync::Arc;
 //! # use object_store::path::Path;
-//! # fn get_object_store() -> Arc<dyn ObjectStore> {
-//! #   Arc::new(LocalFileSystem::new())
-//! # }
 //! # async fn put() {
 //! #
-//! let object_store: Arc<dyn ObjectStore> = get_object_store();
+//! // Replace with an ObjectStore implementation (see "Configuration System" above)
+//! let object_store: Arc<dyn ObjectStore> = todo!();
 //! let path = Path::from("data/file1");
 //! let payload = PutPayload::from_static(b"hello");
 //! object_store.put(&path, payload).await.unwrap();
@@ -299,24 +292,21 @@
 //! [`AsyncWrite`]: tokio::io::AsyncWrite
 //! [`BufWriter`]: buffered::BufWriter
 //!
-//! ```ignore-wasm32
-//! # use object_store::local::LocalFileSystem;
+//! ```
+//! # #[cfg(feature = "tokio")] {
 //! # use object_store::{ObjectStore, ObjectStoreExt, WriteMultipart};
 //! # use std::sync::Arc;
-//! # use bytes::Bytes;
-//! # use tokio::io::AsyncWriteExt;
 //! # use object_store::path::Path;
-//! # fn get_object_store() -> Arc<dyn ObjectStore> {
-//! #   Arc::new(LocalFileSystem::new())
-//! # }
 //! # async fn multi_upload() {
 //! #
-//! let object_store: Arc<dyn ObjectStore> = get_object_store();
+//! // Replace with an ObjectStore implementation (see "Configuration System" above)
+//! let object_store: Arc<dyn ObjectStore> = todo!();
 //! let path = Path::from("data/large_file");
 //! let upload =  object_store.put_multipart(&path).await.unwrap();
 //! let mut write = WriteMultipart::new(upload);
 //! write.write(b"hello");
 //! write.finish().await.unwrap();
+//! # }
 //! # }
 //! ```
 //!
@@ -328,19 +318,14 @@
 //! [`ObjectStore::get_ranges`] provides an efficient way to perform such vectored IO, and will
 //! automatically coalesce adjacent ranges into an appropriate number of parallel requests.
 //!
-//! ```ignore-wasm32
-//! # use object_store::local::LocalFileSystem;
+//! ```
 //! # use object_store::ObjectStore;
 //! # use std::sync::Arc;
-//! # use bytes::Bytes;
-//! # use tokio::io::AsyncWriteExt;
 //! # use object_store::path::Path;
-//! # fn get_object_store() -> Arc<dyn ObjectStore> {
-//! #   Arc::new(LocalFileSystem::new())
-//! # }
 //! # async fn multi_upload() {
 //! #
-//! let object_store: Arc<dyn ObjectStore> = get_object_store();
+//! // Replace with an ObjectStore implementation (see "Configuration System" above)
+//! let object_store: Arc<dyn ObjectStore> = todo!();
 //! let path = Path::from("data/large_file");
 //! let ranges = object_store.get_ranges(&path, &[90..100, 400..600, 0..10]).await.unwrap();
 //! assert_eq!(ranges.len(), 3);
@@ -350,20 +335,15 @@
 //!
 //! To retrieve ranges from a versioned object, use [`ObjectStore::get_opts`] by specifying the range in the [`GetOptions`].
 //!
-//! ```ignore-wasm32
-//! # use object_store::local::LocalFileSystem;
+//! ```
 //! # use object_store::ObjectStore;
 //! # use object_store::GetOptions;
 //! # use std::sync::Arc;
-//! # use bytes::Bytes;
-//! # use tokio::io::AsyncWriteExt;
 //! # use object_store::path::Path;
-//! # fn get_object_store() -> Arc<dyn ObjectStore> {
-//! #   Arc::new(LocalFileSystem::new())
-//! # }
 //! # async fn get_range_with_options() {
 //! #
-//! let object_store: Arc<dyn ObjectStore> = get_object_store();
+//! // Replace with an ObjectStore implementation (see "Configuration System" above)
+//! let object_store: Arc<dyn ObjectStore> = todo!();
 //! let path = Path::from("data/large_file");
 //! let ranges = vec![90..100, 400..600, 0..10];
 //! for range in ranges {
@@ -372,7 +352,7 @@
 //!     // Do something with the data
 //! }
 //! # }
-//! ``````
+//! ```
 //!
 //! # Vectored Write
 //!
@@ -386,19 +366,14 @@
 //! possible to instead allocate memory in chunks and avoid bump allocating. [`PutPayloadMut`]
 //! encapsulates this approach
 //!
-//! ```ignore-wasm32
-//! # use object_store::local::LocalFileSystem;
+//! ```
 //! # use object_store::{ObjectStore, ObjectStoreExt, PutPayloadMut};
 //! # use std::sync::Arc;
-//! # use bytes::Bytes;
-//! # use tokio::io::AsyncWriteExt;
 //! # use object_store::path::Path;
-//! # fn get_object_store() -> Arc<dyn ObjectStore> {
-//! #   Arc::new(LocalFileSystem::new())
-//! # }
 //! # async fn multi_upload() {
 //! #
-//! let object_store: Arc<dyn ObjectStore> = get_object_store();
+//! // Replace with an ObjectStore implementation (see "Configuration System" above)
+//! let object_store: Arc<dyn ObjectStore> = todo!();
 //! let path = Path::from("data/large_file");
 //! let mut buffer = PutPayloadMut::new().with_block_size(8192);
 //! for _ in 0..22 {
@@ -494,15 +469,11 @@
 //! # use object_store::{Error, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion};
 //! # use std::sync::Arc;
 //! # use bytes::Bytes;
-//! # use tokio::io::AsyncWriteExt;
-//! # use object_store::memory::InMemory;
 //! # use object_store::path::Path;
-//! # fn get_object_store() -> Arc<dyn ObjectStore> {
-//! #   Arc::new(InMemory::new())
-//! # }
 //! # fn do_update(b: Bytes) -> Bytes {b}
 //! # async fn conditional_put() {
-//! let store = get_object_store();
+//! // Replace with an ObjectStore implementation (see "Configuration System" above)
+//! let store: Arc<dyn ObjectStore> = todo!();
 //! let path = Path::from("test");
 //!
 //! // Perform a conditional update on path
