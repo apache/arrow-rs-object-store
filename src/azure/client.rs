@@ -52,6 +52,7 @@ use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -79,6 +80,7 @@ static SOURCE_ENCRYPTION_ALGORITHM_HEADER: HeaderName =
     HeaderName::from_static("x-ms-source-encryption-algorithm");
 static COPY_SOURCE_AUTHORIZATION: HeaderName =
     HeaderName::from_static("x-ms-copy-source-authorization");
+static RENAME_SOURCE: HeaderName = HeaderName::from_static("x-ms-rename-source");
 // Put Blob From URL added source CPK headers in 2026-02-06.
 // https://learn.microsoft.com/en-us/rest/api/storageservices/version-2026-02-06
 // before this version you could only specify CPK headers for the destination.
@@ -192,6 +194,8 @@ pub(crate) struct AzureConfig {
     pub credentials: AzureCredentialProvider,
     pub retry_config: RetryConfig,
     pub service: Url,
+    pub dfs_service: Option<Url>,
+    pub dfs_supported: AtomicBool,
     pub is_emulator: bool,
     pub skip_signature: bool,
     pub disable_tagging: bool,
@@ -200,6 +204,21 @@ pub(crate) struct AzureConfig {
 }
 
 impl AzureConfig {
+    pub(crate) fn dfs_enabled(&self) -> bool {
+        !self.is_emulator
+            && self.dfs_service.is_some()
+            && self.dfs_supported.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn dfs_path_url(&self, path: &Path) -> Option<Url> {
+        let mut url = self.dfs_service.as_ref()?.clone();
+        url.path_segments_mut()
+            .unwrap()
+            .push(&self.container)
+            .extend(path.parts());
+        Some(url)
+    }
+
     pub(crate) fn path_url(&self, path: &Path) -> Url {
         let mut url = self.service.clone();
         {
@@ -882,6 +901,89 @@ impl AzureClient {
         Ok(())
     }
 
+    /// Attempt an atomic ADLS Gen2 DFS rename (`PUT` with `x-ms-rename-source`).
+    ///
+    /// Returns `Ok(true)` if the rename succeeded, or `Ok(false)` to fall back to Blob
+    /// copy+delete when DFS is disabled, unsupported by the account (sticky disable), or
+    /// the destination parent directory does not yet exist.
+    pub(crate) async fn try_dfs_rename(
+        &self,
+        from: &Path,
+        to: &Path,
+        overwrite: bool,
+        extensions: http::Extensions,
+    ) -> Result<bool> {
+        if !self.config.dfs_enabled() || self.config.encryption_headers.is_enabled() {
+            return Ok(false);
+        }
+
+        let (Some(url), Some(mut source_url)) =
+            (self.config.dfs_path_url(to), self.config.dfs_path_url(from))
+        else {
+            return Ok(false);
+        };
+
+        let credential = self.get_credential().await?;
+        let mut rename_source = source_url.path().to_string();
+        if let Some(AzureCredential::SASToken(pairs)) = credential.as_deref() {
+            source_url.query_pairs_mut().extend_pairs(pairs);
+            if let Some(q) = source_url.query() {
+                rename_source.push('?');
+                rename_source.push_str(q);
+            }
+        }
+
+        let mut builder = self
+            .client
+            .request(Method::PUT, url.as_str())
+            .extensions(extensions)
+            .header(CONTENT_LENGTH, HeaderValue::from_static("0"))
+            .sensitive_header(&RENAME_SOURCE, rename_source);
+
+        if !overwrite {
+            builder = builder.header(IF_NONE_MATCH, "*");
+        }
+
+        let sensitive = self.config.is_sensitive(&credential);
+        let res = builder
+            .with_azure_authorization(self.crypto(), &credential, &self.config.account)?
+            .retryable(&self.config.retry_config)
+            .sensitive(sensitive)
+            .idempotent(false)
+            .send()
+            .await;
+
+        match res {
+            Ok(_) => Ok(true),
+            Err(err) => {
+                if is_dfs_unsupported_error(&err) {
+                    self.config.dfs_supported.store(false, Ordering::Relaxed);
+                    return Ok(false);
+                }
+                if err.status() == Some(http::StatusCode::NOT_FOUND)
+                    && err
+                        .body()
+                        .is_some_and(|b| b.contains("RenameDestinationParentPathNotFound"))
+                {
+                    return Ok(false);
+                }
+                match err.status() {
+                    Some(http::StatusCode::CONFLICT | http::StatusCode::PRECONDITION_FAILED) => {
+                        Err(crate::Error::AlreadyExists {
+                            path: to.to_string(),
+                            source: Box::new(err),
+                        })
+                    }
+                    Some(http::StatusCode::NOT_FOUND) => Err(crate::Error::NotFound {
+                        path: from.to_string(),
+                        source: Box::new(err),
+                    }),
+                    _ => Err(err.error(STORE, from.to_string())),
+                }
+            }
+        }
+    }
+
     /// Make a Get User Delegation Key request
     /// <https://docs.microsoft.com/en-us/rest/api/storageservices/get-user-delegation-key>
     async fn get_delegation_key_inner(
@@ -1375,6 +1477,19 @@ impl std::fmt::Debug for UserDelegationKey {
     }
 }
 
+fn is_dfs_unsupported_error(err: &crate::client::retry::RetryError) -> bool {
+    matches!(
+        err.status(),
+        Some(http::StatusCode::BAD_REQUEST | http::StatusCode::CONFLICT)
+    ) && err.body().is_some_and(|b| {
+        b.contains("EndpointUnsupportedAccountFeatures")
+            || b.contains("HierarchicalNamespaceNotEnabled")
+            || b.contains("UnsupportedHeader")
+            || b.contains("FeatureVersionMismatch")
+            || b.contains("UnsupportedRestVersion")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1611,6 +1726,8 @@ mod tests {
             credentials: credential_provider,
             crypto: None,
             service: service.try_into().unwrap(),
+            dfs_service: None,
+            dfs_supported: AtomicBool::new(false),
             retry_config: Default::default(),
             is_emulator: false,
             skip_signature: false,
@@ -1722,6 +1839,8 @@ mod tests {
             credentials: credential_provider,
             crypto: None,
             service: "http://example.com".try_into().unwrap(),
+            dfs_service: None,
+            dfs_supported: AtomicBool::new(false),
             retry_config: Default::default(),
             is_emulator: false,
             skip_signature: false,
