@@ -310,6 +310,24 @@ mod tests {
 
     use super::*;
 
+    #[cfg(all(feature = "reqwest", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn http_disabled_by_default() {
+        use crate::ObjectStoreExt;
+
+        let store = HttpBuilder::new()
+            .with_url("http://127.0.0.1:1")
+            .build()
+            .unwrap();
+        let err = store
+            .head(&Path::from("example.parquet"))
+            .await
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("HTTPS"), "{message}");
+        assert!(message.contains("with_allow_http"), "{message}");
+    }
+
     #[tokio::test]
     async fn http_test() {
         maybe_skip_integration!();
