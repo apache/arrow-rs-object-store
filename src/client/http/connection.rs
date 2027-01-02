@@ -103,6 +103,22 @@ impl HttpError {
         #[cfg(target_arch = "wasm32")]
         let is_connect = || false;
 
+        // reqwest reports an HTTPS-only rejection as a generic builder error.
+        // Its scheme error is private, so offer a hint only for plain HTTP URLs.
+        if e.is_builder() && e.url().is_some_and(|url| url.scheme() == "http") {
+            #[derive(Debug, thiserror::Error)]
+            #[error(
+                "{0}. Plain HTTP is disabled by default. Use HTTPS or explicitly enable \
+                 ClientOptions::with_allow_http(true) for a trusted endpoint"
+            )]
+            struct HttpBuilderError(#[source] reqwest::Error);
+
+            return Self::new(
+                HttpErrorKind::InvalidRequest,
+                HttpBuilderError(e.without_url()),
+            );
+        }
+
         let mut kind = if e.is_builder() {
             HttpErrorKind::InvalidRequest
         } else if e.is_timeout() {

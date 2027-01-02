@@ -664,6 +664,29 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::time::timeout;
 
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn test_https_only_error_redacts_url() {
+        let client = HttpClient::new(crate::ClientOptions::new().client().unwrap());
+        let error = client
+            .request(Method::HEAD, "http://127.0.0.1:1/SENSITIVE")
+            .retryable(&RetryConfig::default())
+            .sensitive(true)
+            .send()
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error.inner(),
+            RequestError::Http(error) if error.kind() == HttpErrorKind::InvalidRequest
+        ));
+        let message = error.to_string();
+        assert!(message.contains("HTTPS"), "{message}");
+        assert!(message.contains("with_allow_http"), "{message}");
+        assert!(!message.contains("SENSITIVE"), "{message}");
+        assert!(!format!("{error:?}").contains("SENSITIVE"));
+    }
+
     #[tokio::test]
     async fn test_invalid_request_no_retry() {
         #[derive(Debug)]
