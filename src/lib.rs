@@ -1376,11 +1376,21 @@ pub trait ObjectStore: std::fmt::Display + Send + Sync + Debug + 'static {
     ///
     /// By default, this is implemented as a copy and then delete source. It may not
     /// check when deleting source that it was the same object that was originally copied.
+    ///
+    /// Renaming an object to its own path with [`RenameTargetMode::Overwrite`] leaves it in place.
     async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> Result<()> {
         let RenameOptions {
             target_mode,
             extensions,
         } = options;
+        if from == to && target_mode == RenameTargetMode::Overwrite {
+            // Copy and delete would remove the object, so only check that it exists
+            let options = GetOptions::new()
+                .with_head(true)
+                .with_extensions(extensions);
+            self.get_opts(from, options).await?;
+            return Ok(());
+        }
         let copy_mode = match target_mode {
             RenameTargetMode::Overwrite => CopyMode::Overwrite,
             RenameTargetMode::Create => CopyMode::Create,
