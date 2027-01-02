@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::client::header::{HeaderConfig, get_etag, header_meta};
+use crate::client::header::{HeaderConfig, get_etag, header_meta, parse_content_length};
 use crate::client::retry::RetryContext;
 use crate::client::{HttpResponse, HttpResponseBody};
 use crate::path::Path;
@@ -30,8 +30,8 @@ use futures_util::stream::BoxStream;
 use http::StatusCode;
 use http::header::ToStrError;
 use http::header::{
-    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_RANGE,
-    CONTENT_TYPE,
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH,
+    CONTENT_RANGE, CONTENT_TYPE,
 };
 use http_body_util::BodyExt;
 use std::ops::Range;
@@ -245,10 +245,26 @@ impl<T: GetClient> GetContext<T> {
                                 return Err(Self::err(e));
                             }
 
-                            // Validate the Content-Range of the retry response
-                            let content_range =
-                                parse_range(&parts.headers).map_err(Self::err)?;
-                            let actual = content_range.range;
+                            // Validate the status and range of the retry response
+                            let actual = match parts.status {
+                                StatusCode::PARTIAL_CONTENT => {
+                                    parse_range(&parts.headers).map_err(Self::err)?.range
+                                }
+                                StatusCode::OK => {
+                                    let Some(val) = parts.headers.get(CONTENT_LENGTH) else {
+                                        return Err(Self::err(GetResultError::NotPartial));
+                                    };
+                                    let size = parse_content_length(val)
+                                        .map_err(GetResultError::from)
+                                        .map_err(Self::err)?;
+                                    let actual = 0..size;
+                                    if actual != range {
+                                        return Err(Self::err(GetResultError::NotPartial));
+                                    }
+                                    actual
+                                }
+                                _ => return Err(Self::err(GetResultError::NotPartial)),
+                            };
 
                             // Exact match — use body as-is
                             if actual == range {
@@ -313,22 +329,38 @@ fn get_range_meta(
 ) -> Result<(Range<u64>, ObjectMeta), GetResultError> {
     let mut meta = header_meta(location, &response.headers, cfg)?;
     let range = if let Some(expected) = range {
-        if response.status != StatusCode::PARTIAL_CONTENT {
-            return Err(GetResultError::NotPartial);
+        match response.status {
+            StatusCode::PARTIAL_CONTENT => {
+                let value = parse_range(&response.headers)?;
+                let actual = value.range;
+
+                // Update size to reflect the full size of the object (#5272)
+                meta.size = value.size;
+
+                let expected = expected.as_range(meta.size)?;
+                if actual != expected {
+                    return Err(GetResultError::UnexpectedRange { expected, actual });
+                }
+
+                actual
+            }
+            StatusCode::OK => {
+                // RFC 9110 §14.2 / §14.4: servers may reply 200 OK with the full
+                // representation; ignore any Content-Range header and accept the
+                // response only when Content-Length is explicit and the requested
+                // range covers the entire object.
+                if !response.headers.contains_key(CONTENT_LENGTH) {
+                    return Err(GetResultError::NotPartial);
+                }
+                let expected = expected.as_range(meta.size)?;
+                if expected != (0..meta.size) {
+                    return Err(GetResultError::NotPartial);
+                }
+
+                expected
+            }
+            _ => return Err(GetResultError::NotPartial),
         }
-
-        let value = parse_range(&response.headers)?;
-        let actual = value.range;
-
-        // Update size to reflect the full size of the object (#5272)
-        meta.size = value.size;
-
-        let expected = expected.as_range(meta.size)?;
-        if actual != expected {
-            return Err(GetResultError::UnexpectedRange { expected, actual });
-        }
-
-        actual
     } else {
         0..meta.size
     };
@@ -509,6 +541,74 @@ mod tests {
     }
 
     #[test]
+    fn test_get_range_meta_ok_full_range() {
+        let path = Path::from("test");
+
+        // 200 OK is accepted when the requested range covers the entire object,
+        // ignoring any stray Content-Range header per RFC 9110 §14.4.
+        for (req_range, content_range) in [
+            (GetRange::Bounded(0..12), None),
+            (GetRange::Bounded(0..12), Some("bytes 0-11/12")),
+            (GetRange::Bounded(0..12), Some("invalid")),
+            (GetRange::Bounded(0..100), None),
+            (GetRange::Offset(0), None),
+            (GetRange::Suffix(12), None),
+            (GetRange::Suffix(100), None),
+        ] {
+            let resp = make_response(12, StatusCode::OK, content_range, None);
+            let (range, meta) = get_range_meta(CFG, &path, Some(&req_range), &resp).unwrap();
+            assert_eq!(meta.size, 12);
+            assert_eq!(range, 0..12);
+        }
+
+        // Empty object with suffix range resolves to 0..0.
+        let resp = make_response(0, StatusCode::OK, None, None);
+        let (range, meta) = get_range_meta(CFG, &path, Some(&GetRange::Suffix(10)), &resp).unwrap();
+        assert_eq!(meta.size, 0);
+        assert_eq!(range, 0..0);
+
+        // 200 OK for partial sub-ranges is still rejected as NotPartial.
+        for req_range in [
+            GetRange::Bounded(0..11),
+            GetRange::Bounded(1..12),
+            GetRange::Offset(1),
+            GetRange::Suffix(11),
+            GetRange::Suffix(0),
+        ] {
+            let resp = make_response(12, StatusCode::OK, None, None);
+            let err = get_range_meta(CFG, &path, Some(&req_range), &resp).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Received non-partial response when range requested",
+                "range: {req_range:?}"
+            );
+        }
+
+        // Out-of-bounds ranges return InvalidRangeRequest even on 200 OK.
+        let resp = make_response(12, StatusCode::OK, None, None);
+        let err = get_range_meta(CFG, &path, Some(&GetRange::Bounded(12..20)), &resp).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Wanted range starting at 12, but object was only 12 bytes long"
+        );
+
+        let resp = make_response(0, StatusCode::OK, None, None);
+        let err = get_range_meta(CFG, &path, Some(&GetRange::Offset(0)), &resp).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Wanted range starting at 0, but object was only 0 bytes long"
+        );
+
+        // Other non-206 statuses are rejected even for a full-object range.
+        let resp = make_response(12, StatusCode::NO_CONTENT, None, None);
+        let err = get_range_meta(CFG, &path, Some(&GetRange::Bounded(0..12)), &resp).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Received non-partial response when range requested"
+        );
+    }
+
+    #[test]
     fn test_get_missing_content_length() {
         // Mirrors the GCS config: size falls back to x-goog-stored-content-length.
         const RELAXED: HeaderConfig = HeaderConfig {
@@ -530,6 +630,21 @@ mod tests {
         let (range, meta) = get_range_meta(RELAXED, &path, None, &r).unwrap();
         assert_eq!(meta.size, 355);
         assert_eq!(range, 0..355);
+
+        // Ranged requests must NOT accept 200 OK using only stored_size_header fallback
+        // (e.g. GCS decompressive transcoding sends chunked uncompressed bytes without Content-Length).
+        for req_range in [
+            GetRange::Offset(0),
+            GetRange::Bounded(0..355),
+            GetRange::Suffix(355),
+        ] {
+            let err = get_range_meta(RELAXED, &path, Some(&req_range), &r).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Received non-partial response when range requested",
+                "range: {req_range:?}"
+            );
+        }
 
         // No Content-Length and the stored-size header also absent -> still an error.
         let r = resp(&[]);
@@ -570,6 +685,133 @@ mod tests {
             attributes.get(&Attribute::Metadata("foo".into())),
             Some(&"bar".into())
         );
+    }
+
+    #[tokio::test]
+    async fn test_retry_stream_ok_status() {
+        use crate::BackoffConfig;
+        use crate::client::{HttpError, HttpErrorKind};
+        use futures_util::stream;
+        use http_body_util::StreamBody;
+        use hyper::body::Frame;
+        use parking_lot::Mutex;
+        use std::collections::VecDeque;
+        use std::time::Duration;
+
+        #[derive(Debug)]
+        struct StubClient {
+            responses: Mutex<VecDeque<HttpResponse>>,
+            retry_config: RetryConfig,
+        }
+
+        #[async_trait]
+        impl GetClient for StubClient {
+            const STORE: &'static str = "STUB";
+            const HEADER_CONFIG: HeaderConfig = HeaderConfig {
+                etag_required: false,
+                last_modified_required: false,
+                stored_size_header: Some("x-goog-stored-content-length"),
+                version_header: None,
+                user_defined_metadata_prefix: None,
+            };
+
+            fn retry_config(&self) -> &RetryConfig {
+                &self.retry_config
+            }
+
+            async fn get_request(
+                &self,
+                _ctx: &mut RetryContext,
+                _path: &Path,
+                _options: GetOptions,
+            ) -> Result<HttpResponse> {
+                Ok(self.responses.lock().pop_front().unwrap())
+            }
+        }
+
+        fn err_body(prefix: Option<&'static [u8]>) -> HttpResponseBody {
+            let mut frames: Vec<Result<Frame<Bytes>, HttpError>> = Vec::new();
+            if let Some(bytes) = prefix {
+                frames.push(Ok(Frame::data(Bytes::from_static(bytes))));
+            }
+            frames.push(Err(HttpError::new(
+                HttpErrorKind::Unknown,
+                std::io::Error::other("injected"),
+            )));
+            HttpResponseBody::new(StreamBody::new(stream::iter(frames)))
+        }
+
+        let run_retry = |prefix: Option<&'static [u8]>, retry_resp: HttpResponse| async move {
+            let initial = http::Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_LENGTH, 10)
+                .header(ETAG, "abc")
+                .body(err_body(prefix))
+                .unwrap();
+            let client = Arc::new(StubClient {
+                responses: Mutex::new(VecDeque::from([initial, retry_resp])),
+                retry_config: RetryConfig {
+                    backoff: BackoffConfig {
+                        init_backoff: Duration::from_millis(1),
+                        max_backoff: Duration::from_millis(10),
+                        base: 2.0,
+                    },
+                    max_retries: 1,
+                    retry_timeout: Duration::from_secs(10),
+                },
+            });
+            client
+                .get_opts(&Path::from("test"), GetOptions::default())
+                .await
+                .unwrap()
+                .bytes()
+                .await
+        };
+
+        let retry_resp = |status: StatusCode, headers: &[(&str, &str)]| {
+            let mut b = http::Response::builder().status(status).header(ETAG, "abc");
+            for (k, v) in headers {
+                b = b.header(*k, *v);
+            }
+            b.body(HttpResponseBody::from("helloworld".to_string()))
+                .unwrap()
+        };
+
+        // 200 OK retry matching full remaining range 0..10 succeeds (ignoring stray Content-Range).
+        let bytes = run_retry(
+            None,
+            retry_resp(
+                StatusCode::OK,
+                &[("content-length", "10"), ("content-range", "invalid")],
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bytes.as_ref(), b"helloworld");
+
+        // Partial remaining range, stored_size_header-only, and non-200/206 retries fail as NotPartial.
+        for (prefix, status, headers) in [
+            (
+                Some(&b"hello"[..]),
+                StatusCode::OK,
+                &[("content-length", "10")][..],
+            ),
+            (
+                None,
+                StatusCode::OK,
+                &[("x-goog-stored-content-length", "10")][..],
+            ),
+            (None, StatusCode::ACCEPTED, &[("content-length", "10")][..]),
+        ] {
+            let err = run_retry(prefix, retry_resp(status, headers))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("Received non-partial response when range requested"),
+                "{err}"
+            );
+        }
     }
 }
 #[cfg(all(test, feature = "http-base", not(target_arch = "wasm32")))]
@@ -975,6 +1217,205 @@ mod http_tests {
             result.as_ref(),
             b"helloworld",
             "expected correct 10-byte content"
+        );
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn test_http_200_full_range() {
+        use crate::{Error, GetOptions, GetRange, ObjectStore};
+
+        let mock = MockServer::new().await;
+        let store = HttpBuilder::new()
+            .with_client_options(ClientOptions::new().with_allow_http(true))
+            .with_url(mock.url())
+            .build()
+            .unwrap();
+        let path = Path::from("data.bin");
+
+        // Exact #806 case: 200 OK with stray Content-Range for full-object bounded range.
+        mock.push_fn(|req| {
+            assert_eq!(req.headers()[RANGE], "bytes=0-11");
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_LENGTH, 12)
+                .header(CONTENT_RANGE, "bytes 0-11/12")
+                .body("hello world!".to_string())
+                .unwrap()
+        });
+        let b = store.get_range(&path, 0..12).await.unwrap();
+        assert_eq!(b.as_ref(), b"hello world!");
+
+        // Full-object ranges via Bounded (clamped), Offset(0), and Suffix without Content-Range.
+        for (req_range, expected_header) in [
+            (GetRange::Bounded(0..100), "bytes=0-99"),
+            (GetRange::Offset(0), "bytes=0-"),
+            (GetRange::Suffix(12), "bytes=-12"),
+            (GetRange::Suffix(100), "bytes=-100"),
+        ] {
+            mock.push_fn(move |req| {
+                assert_eq!(req.headers()[RANGE], expected_header);
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_LENGTH, 12)
+                    .body("hello world!".to_string())
+                    .unwrap()
+            });
+            let opts = GetOptions {
+                range: Some(req_range),
+                ..Default::default()
+            };
+            let res = store.get_opts(&path, opts).await.unwrap();
+            assert_eq!(res.range, 0..12);
+            assert_eq!(res.meta.size, 12);
+            assert_eq!(res.bytes().await.unwrap().as_ref(), b"hello world!");
+        }
+
+        // Empty object with Suffix range and 200 OK.
+        mock.push_fn(|req| {
+            assert_eq!(req.headers()[RANGE], "bytes=-10");
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_LENGTH, 0)
+                .body(String::new())
+                .unwrap()
+        });
+        let res = store
+            .get_opts(
+                &path,
+                GetOptions {
+                    range: Some(GetRange::Suffix(10)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.range, 0..0);
+        assert_eq!(res.meta.size, 0);
+        assert!(res.bytes().await.unwrap().is_empty());
+
+        // Partial and out-of-bounds ranges on 200 OK still return Error::NotSupported.
+        for req_range in [
+            GetRange::Bounded(0..11),
+            GetRange::Bounded(2..5),
+            GetRange::Offset(1),
+            GetRange::Suffix(5),
+            GetRange::Bounded(12..20),
+        ] {
+            mock.push(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_LENGTH, 12)
+                    .body("hello world!".to_string())
+                    .unwrap(),
+            );
+            let err = store
+                .get_opts(
+                    &path,
+                    GetOptions {
+                        range: Some(req_range),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::NotSupported { .. }),
+                "expected NotSupported, got {err:?}"
+            );
+        }
+
+        // 200 OK without Content-Length for a ranged request is rejected as NotSupported.
+        mock.push(
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Chunked::new(vec![Ok(Bytes::from_static(b"hello world!"))]))
+                .unwrap(),
+        );
+        let err = store.get_range(&path, 0..12).await.unwrap_err();
+        assert!(
+            matches!(err, Error::NotSupported { .. }),
+            "expected NotSupported, got {err:?}"
+        );
+
+        // Non-200/206 status for a full-object range is rejected as NotSupported.
+        mock.push(
+            Response::builder()
+                .status(StatusCode::ACCEPTED)
+                .header(CONTENT_LENGTH, 12)
+                .body("hello world!".to_string())
+                .unwrap(),
+        );
+        let err = store.get_range(&path, 0..12).await.unwrap_err();
+        assert!(
+            matches!(err, Error::NotSupported { .. }),
+            "expected NotSupported, got {err:?}"
+        );
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn test_stream_retry_200_full_range() {
+        let mock = MockServer::new().await;
+        let retry = RetryConfig {
+            backoff: Default::default(),
+            max_retries: 3,
+            retry_timeout: Duration::from_secs(1000),
+        };
+        let store = HttpBuilder::new()
+            .with_client_options(ClientOptions::new().with_allow_http(true))
+            .with_retry(retry)
+            .with_url(mock.url())
+            .build()
+            .unwrap();
+        let path = Path::from("test");
+
+        // Error before any data bytes arrive: retry requests bytes=0-9, server responds 200 OK.
+        mock.push(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_LENGTH, 10)
+                .header(ETAG, "abc")
+                .body(Chunked::new(vec![Ok(Bytes::new()), Err(())]))
+                .unwrap(),
+        );
+        mock.push_fn(|req| {
+            assert_eq!(req.headers()[RANGE], "bytes=0-9");
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_LENGTH, 10)
+                .header(ETAG, "abc")
+                .body("helloworld".to_string())
+                .unwrap()
+        });
+        let result = store.get(&path).await.unwrap().bytes().await.unwrap();
+        assert_eq!(result.as_ref(), b"helloworld");
+
+        // Error after partial data arrives: retry requests bytes=5-9, 200 OK must be rejected.
+        mock.push(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_LENGTH, 10)
+                .header(ETAG, "abc")
+                .body(Chunked::new(vec![
+                    Ok(Bytes::from_static(b"hello")),
+                    Err(()),
+                ]))
+                .unwrap(),
+        );
+        mock.push_fn(|req| {
+            assert_eq!(req.headers()[RANGE], "bytes=5-9");
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_LENGTH, 10)
+                .header(ETAG, "abc")
+                .body("helloworld".to_string())
+                .unwrap()
+        });
+        let err = store.get(&path).await.unwrap().bytes().await.unwrap_err();
+        assert!(
+            err.to_string().contains("Range request not supported"),
+            "{err}"
         );
     }
 }

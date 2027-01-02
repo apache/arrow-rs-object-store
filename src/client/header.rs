@@ -20,8 +20,8 @@
 use crate::ObjectMeta;
 use crate::path::Path;
 use chrono::{DateTime, TimeZone, Utc};
-use http::HeaderMap;
 use http::header::{CONTENT_LENGTH, ETAG, LAST_MODIFIED};
+use http::{HeaderMap, HeaderValue};
 
 #[derive(Debug, Copy, Clone)]
 /// Configuration for header extraction
@@ -118,6 +118,20 @@ pub(crate) fn get_etag(headers: &HeaderMap) -> Result<String, Error> {
         .to_string())
 }
 
+/// Parses a `Content-Length` (or equivalent size) header value as `u64`
+pub(crate) fn parse_content_length(value: &HeaderValue) -> Result<u64, Error> {
+    let content_length = value
+        .to_str()
+        .map_err(|source| Error::BadHeader { source })?;
+
+    content_length
+        .parse()
+        .map_err(|source| Error::InvalidContentLength {
+            content_length: content_length.into(),
+            source,
+        })
+}
+
 /// Extracts [`ObjectMeta`] from the provided [`HeaderMap`]
 pub(crate) fn header_meta(
     location: &Path,
@@ -155,16 +169,7 @@ pub(crate) fn header_meta(
         .or_else(|| cfg.stored_size_header.and_then(|h| headers.get(h)))
         .ok_or(Error::MissingContentLength)?;
 
-    let content_length = content_length
-        .to_str()
-        .map_err(|source| Error::BadHeader { source })?;
-
-    let size = content_length
-        .parse()
-        .map_err(|source| Error::InvalidContentLength {
-            content_length: content_length.into(),
-            source,
-        })?;
+    let size = parse_content_length(content_length)?;
 
     let version = match cfg.version_header.and_then(|h| headers.get(h)) {
         Some(v) => Some(
