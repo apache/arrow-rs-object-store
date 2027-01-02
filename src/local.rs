@@ -229,13 +229,27 @@ fn close_handle(handle: std::os::windows::io::RawHandle) -> std::result::Result<
 /// * Broken symlinks will be silently ignored by listing operations
 /// * No effort is made to prevent breaking symlinks when deleting files
 /// * Symlinks that resolve to paths outside the root **will** be followed
-/// * Mutating a file through one or more symlinks will mutate the underlying file
+/// * Mutating a file through a symlinked directory will mutate the underlying file
+/// * Writing to a path that is itself a symlink will replace the symlink, not the file it points to
 /// * Deleting a path that resolves to a symlink will only delete the symlink
+/// * Copying a symlink copies the contents of the file it points to
+/// * Renaming a symlink with [`RenameTargetMode::Overwrite`] moves the symlink itself. In particular,
+///   renaming a symlink onto the file it points to **will** replace that file with a symlink to
+///   itself, losing the data
 ///
-/// # Cross-Filesystem Copy
+/// Additionally, on Unix, renaming with [`RenameTargetMode::Overwrite`] is a no-op if both paths
+/// refer to the same file, either because they are hard links to it, or because they reach it
+/// through a symlinked directory. The rename will succeed, but the source path will still exist.
 ///
-/// [`LocalFileSystem::copy_opts`] is implemented using [`std::fs::hard_link`], and therefore
-/// does not support copying across filesystem boundaries.
+/// # Copy
+///
+/// [`LocalFileSystem::copy_opts`] copies the file contents, and can therefore copy across
+/// filesystem boundaries. On Linux this uses `copy_file_range`, which allows filesystems with
+/// reflink support, such as Btrfs and XFS, to share the underlying storage instead of
+/// duplicating the data.
+///
+/// [`LocalFileSystem::rename_opts`] with [`RenameTargetMode::Create`] is implemented as a copy
+/// followed by a delete, and therefore has the same characteristics.
 ///
 #[derive(Clone, Debug)]
 pub struct LocalFileSystem {
@@ -634,78 +648,30 @@ impl ObjectStore for LocalFileSystem {
         let to = self.path_to_filesystem(to)?;
         let fsync = self.fsync;
 
-        match mode {
-            CopyMode::Overwrite => {
-                let mut id = 0;
-                // In order to make this atomic we:
-                //
-                // - hard link to a hidden temporary file
-                // - atomically rename this temporary file into place
-                //
-                // This is necessary because hard_link returns an error if the destination already exists
-                maybe_spawn_blocking(move || {
-                    loop {
-                        let staged = staged_upload_path(&to, &id.to_string());
-                        // Stage via a temporary hard link; the source is already durable so the
-                        // staging link itself needs no fsync (the publish rename below fsyncs the
-                        // shared parent directory).
-                        match std::fs::hard_link(&from, &staged) {
-                            // `rename` bundles in the fsync of `to`'s parent directory.
-                            Ok(_) => match rename(&staged, &to, fsync) {
-                                Ok(_) => return Ok(()),
-                                Err(source) => {
-                                    let _ = std::fs::remove_file(&staged); // Attempt to clean up
-                                    return Err(Error::UnableToCopyFile { from, to, source }.into());
-                                }
-                            },
-                            Err(source) => match source.kind() {
-                                ErrorKind::AlreadyExists => id += 1,
-                                ErrorKind::NotFound => match from.exists() {
-                                    true => create_parent_dirs(&to, source, fsync)?,
-                                    false => {
-                                        return Err(Error::NotFound { path: from, source }.into());
-                                    }
-                                },
-                                _ => {
-                                    return Err(Error::UnableToCopyFile { from, to, source }.into());
-                                }
-                            },
-                        }
-                    }
+        maybe_spawn_blocking(move || {
+            // Open the source first so that a missing source doesn't create any directories
+            let mut src = open_file(&from)?;
+
+            // To make this atomic, copy to a hidden staging file next to `to` and then publish it
+            let (mut file, staged) = new_staged_upload(&to, fsync)?;
+
+            // On Linux `io::copy` uses `copy_file_range`, allowing the filesystem to reflink
+            let result = io::copy(&mut src, &mut file)
+                .map_err(|source| {
+                    let (from, to) = (from, to.clone());
+                    Error::UnableToCopyFile { from, to, source }.into()
                 })
-                .await
+                .and_then(|_| match mode {
+                    CopyMode::Overwrite => finish_staged_rename(file, &staged, &to, fsync),
+                    CopyMode::Create => finish_staged_hard_link(file, &staged, &to, fsync),
+                });
+
+            if result.is_err() {
+                let _ = std::fs::remove_file(&staged); // Attempt to cleanup
             }
-            CopyMode::Create => {
-                maybe_spawn_blocking(move || {
-                    loop {
-                        // The source is an existing object that is already durable, so no file
-                        // sync is needed; `hard_link` bundles in the fsync of `to`'s parent dir.
-                        match hard_link(&from, &to, fsync) {
-                            Ok(_) => return Ok(()),
-                            Err(source) => match source.kind() {
-                                ErrorKind::AlreadyExists => {
-                                    return Err(Error::AlreadyExists {
-                                        path: to.to_str().unwrap().to_string(),
-                                        source,
-                                    }
-                                    .into());
-                                }
-                                ErrorKind::NotFound => match from.exists() {
-                                    true => create_parent_dirs(&to, source, fsync)?,
-                                    false => {
-                                        return Err(Error::NotFound { path: from, source }.into());
-                                    }
-                                },
-                                _ => {
-                                    return Err(Error::UnableToCopyFile { from, to, source }.into());
-                                }
-                            },
-                        }
-                    }
-                })
-                .await
-            }
-        }
+            result
+        })
+        .await
     }
 
     async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> Result<()> {
@@ -1575,6 +1541,105 @@ mod tests {
         copy_rename_nonexistent_object(&integration).await;
         stream_get(&integration).await;
         put_opts(&integration, false).await;
+    }
+
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn copy_creates_independent_file() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = TempDir::new().unwrap();
+        let integration = LocalFileSystem::new_with_prefix(root.path()).unwrap();
+
+        let source = Path::from("source");
+        integration.put(&source, "data".into()).await.unwrap();
+
+        let overwrite = Path::from("a/overwrite");
+        integration.copy(&source, &overwrite).await.unwrap();
+        let create = Path::from("b/create");
+        integration
+            .copy_if_not_exists(&source, &create)
+            .await
+            .unwrap();
+
+        let source_meta = fs::metadata(root.path().join("source")).unwrap();
+        for dest in [&overwrite, &create] {
+            let meta = fs::metadata(root.path().join(dest.as_ref())).unwrap();
+            assert_ne!(meta.ino(), source_meta.ino());
+            assert_eq!(meta.nlink(), 1);
+        }
+
+        // No staging files are left behind, including by a failed copy
+        integration
+            .copy_if_not_exists(&source, &create)
+            .await
+            .unwrap_err();
+        for dir in ["a", "b"] {
+            assert_eq!(fs::read_dir(root.path().join(dir)).unwrap().count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn copy_symlink_onto_target() {
+        let root = TempDir::new().unwrap();
+        let integration = LocalFileSystem::new_with_prefix(root.path()).unwrap();
+
+        let target = Path::from("target");
+        let link = Path::from("link");
+        integration.put(&target, "data".into()).await.unwrap();
+        std::os::unix::fs::symlink("target", root.path().join("link")).unwrap();
+
+        // Must not replace the target with a symlink to itself
+        integration.copy(&link, &target).await.unwrap();
+
+        let target_meta = symlink_metadata(root.path().join("target")).unwrap();
+        assert!(target_meta.is_file());
+        for path in [&link, &target] {
+            let data = integration.get(path).await.unwrap().bytes().await.unwrap();
+            assert_eq!(data, Bytes::from("data"));
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn rename_same_file_is_noop() {
+        let root = TempDir::new().unwrap();
+        let integration = LocalFileSystem::new_with_prefix(root.path()).unwrap();
+
+        let source = Path::from("a/file");
+        integration.put(&source, "data".into()).await.unwrap();
+        std::os::unix::fs::symlink("a", root.path().join("b")).unwrap();
+        fs::hard_link(root.path().join("a/file"), root.path().join("hard_link")).unwrap();
+
+        for dest in [Path::from("b/file"), Path::from("hard_link")] {
+            integration.rename(&source, &dest).await.unwrap();
+            for path in [&source, &dest] {
+                let data = integration.get(path).await.unwrap().bytes().await.unwrap();
+                assert_eq!(data, Bytes::from("data"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_copy_cleans_up_staged_files() {
+        // https://github.com/apache/arrow-rs-object-store/issues/973
+        let root = TempDir::new().unwrap();
+        let integration = LocalFileSystem::new_with_prefix(root.path()).unwrap();
+
+        let a = Path::from("a");
+        let b = Path::from("b");
+        integration.put(&a, "x".into()).await.unwrap();
+        integration.copy(&a, &b).await.unwrap();
+        integration.copy(&a, &b).await.unwrap();
+
+        // Read the directory directly as `list` hides staged files
+        let mut files: Vec<_> = fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        files.sort_unstable();
+        assert_eq!(files, ["a", "b"]);
     }
 
     #[tokio::test]
