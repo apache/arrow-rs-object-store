@@ -35,6 +35,7 @@ use http::header::{
     HeaderMap, HeaderName, HeaderValue, IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH,
     IF_UNMODIFIED_SINCE, RANGE,
 };
+use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -410,12 +411,14 @@ fn string_to_sign_sas(
     .to_string();
     let signed_start = start.to_rfc3339_opts(SecondsFormat::Secs, true);
     let signed_expiry = end.to_rfc3339_opts(SecondsFormat::Secs, true);
+    // Azure requires the URL-decoded path here
+    let path = percent_decode_str(u.path()).decode_utf8_lossy();
     let canonicalized_resource = if u.host_str().unwrap_or_default().contains(account) {
-        format!("/blob/{}{}", account, u.path())
+        format!("/blob/{}{}", account, path)
     } else {
         // NOTE: in case of the emulator, the account name is not part of the host
         //      but the path starts with the account name
-        format!("/blob{}", u.path())
+        format!("/blob{}", path)
     };
 
     (
@@ -1397,5 +1400,27 @@ mod tests {
             .unwrap();
 
         assert_eq!(request.headers().get(&VERSION).unwrap(), "2026-02-06");
+    }
+
+    #[test]
+    fn test_string_to_sign_sas_decodes_path() {
+        let now = Utc::now();
+        for (encoded, decoded) in [
+            ("file.txt", "file.txt"),
+            ("a%20b.txt", "a b.txt"),
+            ("%C3%BC.txt", "ü.txt"),
+            ("p%25q.txt", "p%q.txt"),
+            ("x%23y.txt", "x#y.txt"),
+            ("q%3Fr.txt", "q?r.txt"),
+        ] {
+            for base in [
+                "https://account.blob.core.windows.net",
+                "http://127.0.0.1:10000/account",
+            ] {
+                let url = Url::parse(&format!("{base}/container/{encoded}")).unwrap();
+                let (.., resource) = string_to_sign_sas(&url, &Method::GET, "account", &now, &now);
+                assert_eq!(resource, format!("/blob/account/container/{decoded}"));
+            }
+        }
     }
 }
