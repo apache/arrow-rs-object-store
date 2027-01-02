@@ -17,12 +17,14 @@
 
 use super::STORE;
 use crate::client::get::GetClient;
-use crate::client::header::HeaderConfig;
+use crate::client::header::{HeaderConfig, parse_content_length};
 use crate::client::retry::{self, RetryConfig, RetryContext, RetryExt};
 use crate::client::{GetOptionsExt, HttpClient, HttpError, HttpResponse};
 use crate::path::{DELIMITER, Path};
 use crate::util::deserialize_rfc1123;
-use crate::{Attribute, Attributes, ClientOptions, GetOptions, ObjectMeta, PutPayload, Result};
+use crate::{
+    Attribute, Attributes, ClientOptions, GetOptions, GetRange, ObjectMeta, PutPayload, Result,
+};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use http::header::{
@@ -381,7 +383,7 @@ impl GetClient for Client {
             true => Method::HEAD,
             false => Method::GET,
         };
-        let has_range = options.range.is_some();
+        let requested_range = options.range.clone();
         let builder = self.client.request(method, url);
 
         let res = builder
@@ -404,9 +406,12 @@ impl GetClient for Client {
                 .into(),
             })?;
 
-        // We expect a 206 Partial Content response if a range was requested
-        // a 200 OK response would indicate the server did not fulfill the request
-        if has_range && res.status() != StatusCode::PARTIAL_CONTENT {
+        // Expect 206 Partial Content for range requests, or 200 OK when the full
+        // object matches the requested range.
+        if let Some(range) = requested_range
+            && res.status() != StatusCode::PARTIAL_CONTENT
+            && !is_full_range_ok_response(&res, &range)
+        {
             return Err(crate::Error::NotSupported {
                 source: Box::new(Error::RangeNotSupported {
                     href: path.to_string(),
@@ -416,6 +421,18 @@ impl GetClient for Client {
 
         Ok(res)
     }
+}
+
+fn is_full_range_ok_response(res: &HttpResponse, range: &GetRange) -> bool {
+    if res.status() != StatusCode::OK {
+        return false;
+    }
+
+    let Some(Ok(size)) = res.headers().get(CONTENT_LENGTH).map(parse_content_length) else {
+        return false;
+    };
+
+    matches!(range.as_range(size), Ok(r) if r == (0..size))
 }
 
 /// The response returned by a PROPFIND request, i.e. list
