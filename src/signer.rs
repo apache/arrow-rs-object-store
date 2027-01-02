@@ -43,6 +43,26 @@ pub use url::Url;
 ///     .with_query([("partNumber", "1"), ("uploadId", "abc123")])
 ///     .with_signed_header(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
 /// ```
+///
+/// For an S3 download, set the response's `Content-Disposition` with a signed query
+/// parameter. Pass the filename unencoded so the signer can encode it once.
+///
+/// ```
+/// # use object_store::signer::{SignedUrlOptions, Signer, Url};
+/// # use object_store::path::Path;
+/// # use std::time::Duration;
+/// # use http::Method;
+/// # async fn download(signer: &dyn Signer, path: &Path) -> object_store::Result<Url> {
+/// let options = SignedUrlOptions::new().with_query([(
+///     "response-content-disposition",
+///     r#"attachment; filename="sales report.csv""#,
+/// )]);
+/// let url = signer
+///     .signed_url_opts(Method::GET, path, Duration::from_secs(300), &options)
+///     .await?;
+/// # Ok(url)
+/// # }
+/// ```
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct SignedUrlOptions {
