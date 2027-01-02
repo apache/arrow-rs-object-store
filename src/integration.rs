@@ -954,6 +954,11 @@ pub async fn rename_and_copy(storage: &DynObjectStore) {
     assert!(result.is_err());
     assert!(matches!(result.unwrap_err(), Error::NotFound { .. }));
 
+    // rename() to the same path keeps the object
+    storage.rename(&path2, &path2).await.unwrap();
+    let new_contents = storage.get(&path2).await.unwrap().bytes().await.unwrap();
+    assert_eq!(&new_contents, &contents1);
+
     // Clean up
     storage.delete(&path2).await.unwrap();
 }

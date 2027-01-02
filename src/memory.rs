@@ -634,6 +634,28 @@ mod tests {
         assert_eq!(&*read_data, data);
     }
 
+    #[tokio::test]
+    async fn rename_same_path() {
+        let integration = InMemory::new();
+        let path = Path::from("some_file");
+
+        let err = integration.rename(&path, &path).await.unwrap_err();
+        assert!(matches!(err, crate::Error::NotFound { .. }));
+
+        let data = Bytes::from("arbitrary data");
+        integration.put(&path, data.clone().into()).await.unwrap();
+        integration.rename(&path, &path).await.unwrap();
+
+        let err = integration
+            .rename_if_not_exists(&path, &path)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::Error::AlreadyExists { .. }));
+
+        let read_data = integration.get(&path).await.unwrap().bytes().await.unwrap();
+        assert_eq!(read_data, data);
+    }
+
     const NON_EXISTENT_NAME: &str = "nonexistentname";
 
     #[tokio::test]
